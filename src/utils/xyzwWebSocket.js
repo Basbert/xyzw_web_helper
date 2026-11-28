@@ -8,6 +8,12 @@ import { g_utils } from "./bonProtocol.js";
 import { sleep } from "./helperTaskRunner.js";
 import { gameLogger, wsLogger } from "./logger.js";
 
+const IDLE_BEFORE_PROBE_MS = 120_000;
+const PROBE_RESPONSE_MS = 15_000;
+// The store checks every 10 s. After a missed window, allow a fresh round trip.
+const MAX_PROBE_AGE_MS = 45_000;
+const PROBE_COMMAND = "system_getdatabundlever";
+
 /**
  * 错误码映射表
  * 用于将服务器返回的错误码转换为可读的错误描述
@@ -512,6 +518,8 @@ export class XyzwWebSocketClient {
     this.heartbeatStartTimer = null;
     this.heartbeatWorker = null;
     this.lastWorkerHeartbeatAt = null;
+    this.lastReceivedAt = 0;
+    this.healthProbe = null;
     this.handshakeTimer = null;
     this.reconnectTimer = null;
     this.reconnectResetTimer = null;
@@ -570,15 +578,7 @@ export class XyzwWebSocketClient {
     const handshakeTimer = setTimeout(() => {
       if (this.handshakeTimer !== handshakeTimer || this.socket !== socket)
         return;
-      this.socket = null;
-      this.connected = false;
-      this._clearTimers();
-      $CacheManager.delCache?.(this.sendCacheKey);
-      try {
-        socket.close();
-      } catch (error) {
-        wsLogger.warn("关闭超时连接失败", error);
-      }
+      this._closeFailedSocket(socket);
       this.onDisconnect?.({ code: 1006, reason: "连接握手超时" });
     }, 15000);
     this.handshakeTimer = handshakeTimer;
@@ -589,6 +589,7 @@ export class XyzwWebSocketClient {
       this.handshakeTimer = null;
       wsLogger.info("连接成功");
       this.connected = true;
+      this.lastReceivedAt = Date.now();
       // 启动心跳机制
       this._setupHeartbeat();
       // 启动消息队列处理
@@ -598,6 +599,8 @@ export class XyzwWebSocketClient {
 
     socket.onmessage = (evt) => {
       if (this.socket !== socket) return;
+      this.lastReceivedAt = Date.now();
+      this.healthProbe = null;
       try {
         let packet;
         if (typeof evt.data === "string") {
@@ -774,18 +777,68 @@ export class XyzwWebSocketClient {
     socket.onerror = (error) => {
       if (this.socket !== socket) return;
       wsLogger.error("WebSocket 错误:", error);
-      this.socket = null;
-      this.connected = false;
-      this._clearTimers();
-      $CacheManager.delCache?.(this.sendCacheKey);
-      try {
-        socket.close();
-      } catch (closeError) {
-        wsLogger.warn("关闭错误连接失败", closeError);
-      }
+      this._closeFailedSocket(socket);
       if (this.onError) this.onError(error);
       this.onDisconnect?.({ code: 1006, reason: "连接错误" });
     };
+  }
+
+  _closeFailedSocket(socket) {
+    this.socket = null;
+    this.connected = false;
+    this._clearTimers();
+    $CacheManager.delCache?.(this.sendCacheKey);
+    try {
+      socket.close();
+    } catch (error) {
+      wsLogger.warn("关闭失效连接失败", error);
+    }
+  }
+
+  /**
+   * Verify a quiet foreground connection using a read with an expected reply.
+   * @param {() => boolean} isCurrent Whether this account and foreground session still want the check.
+   */
+  checkLiveness(isCurrent) {
+    const socket = this.socket;
+    if (!socket || !this.connected || !isCurrent()) return;
+    const now = Date.now();
+    const probe = this.healthProbe;
+    const age = probe?.isCurrent() ? now - probe.sentAt : null;
+    const open = socket.readyState === WebSocket.OPEN;
+    if (
+      !open ||
+      (age !== null && age >= PROBE_RESPONSE_MS && age <= MAX_PROBE_AGE_MS)
+    ) {
+      if (this.beforeSend && !this.beforeSend({ cmd: PROBE_COMMAND })) return;
+      this._closeFailedSocket(socket);
+      this.onDisconnect?.({
+        reason: open ? "连接检查未收到服务器回包" : "浏览器连接已关闭",
+      });
+      return;
+    }
+    const quietMs = now - this.lastReceivedAt;
+    if (
+      (quietMs >= 0 && quietMs < IDLE_BEFORE_PROBE_MS) ||
+      (age !== null && age >= 0 && age < PROBE_RESPONSE_MS) ||
+      this.sendQueue.some((task) => task.cmd === PROBE_COMMAND)
+    )
+      return;
+
+    const lastReceivedAt = this.lastReceivedAt;
+    this.send(
+      PROBE_COMMAND,
+      {},
+      {
+        beforeSend: () =>
+          this.socket === socket &&
+          this.lastReceivedAt === lastReceivedAt &&
+          isCurrent(),
+        onSent: () => {
+          this.healthProbe = { sentAt: Date.now(), isCurrent };
+        },
+      },
+    );
   }
 
   /** 注册消息回调 */
@@ -1078,6 +1131,7 @@ export class XyzwWebSocketClient {
     };
 
     this.sendQueue.push(task);
+    this._processQueueLoop();
     return task;
   }
 
@@ -1264,10 +1318,12 @@ export class XyzwWebSocketClient {
 
   /** 队列处理循环 */
   _processQueueLoop() {
-    if (this.sendQueueTimer) {
-      clearTimeout(this.sendQueueTimer);
-      this.sendQueueTimer = null;
-    }
+    if (
+      this.sendQueueTimer !== null ||
+      !this.connected ||
+      !this.sendQueue.length
+    )
+      return;
 
     const socket = this.socket;
     let timerId = null;
@@ -1278,6 +1334,10 @@ export class XyzwWebSocketClient {
         this.socket !== socket ||
         !this.connected
       ) {
+        return;
+      }
+      if (!this.sendQueue.length) {
+        this.sendQueueTimer = null;
         return;
       }
       timerId = setTimeout(runStep, 50);
@@ -1710,7 +1770,8 @@ export class XyzwWebSocketClient {
 
   /** Cancel the connection's requests, unsent commands and scheduled callbacks. */
   _clearTimers() {
-    this.sendQueue.length = 0;
+    this.cancelPendingCommands();
+    this.healthProbe = null;
     this.lastWorkerHeartbeatAt = null;
     if (this.heartbeatWorker) {
       this.heartbeatWorker.terminate();
@@ -1728,18 +1789,9 @@ export class XyzwWebSocketClient {
     }
     this.isReconnecting = false;
     this.dialogStatus = false;
-    for (const [id, request] of Object.entries(this.promises)) {
-      clearTimeout(request.timer);
-      delete this.promises[id];
-      request.reject(new Error("WebSocket 连接已关闭"));
-    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
-    }
-    if (this.sendQueueTimer) {
-      clearTimeout(this.sendQueueTimer);
-      this.sendQueueTimer = null;
     }
   }
 }

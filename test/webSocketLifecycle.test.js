@@ -49,7 +49,10 @@ async function createClient(file, exportName, extraGlobals = {}, options = {}) {
     WebSocket: { OPEN: 1 },
     setTimeout(callback) {
       const id = ++nextId;
-      timers.set(id, callback);
+      timers.set(id, () => {
+        timers.delete(id);
+        return callback();
+      });
       return id;
     },
     clearTimeout(id) {
@@ -86,17 +89,21 @@ for (const [file, name] of [
   test(`${name} clears request timers for sequence and legacy command responses`, async () => {
     const { client, timers } = await createClient(file, name);
     const first = client.sendWithPromise("role_getroleinfo");
-    assert.equal(timers.size, 1);
+    const firstTimer = client.promises[client.seq].timer;
+    assert.ok(timers.has(firstTimer));
     client._handlePromiseResponse({ resp: client.seq, code: 0, body: "first" });
     assert.equal(await first, "first");
-    assert.equal(timers.size, 0);
+    assert.equal(timers.has(firstTimer), false);
     const second = client.sendWithPromise("role_getroleinfo");
+    const secondTimer = client.promises[client.seq].timer;
     client._handlePromiseResponse({
       cmd: "role_getroleinforesp",
       code: 0,
       body: "second",
     });
     assert.equal(await second, "second");
+    assert.equal(timers.has(secondTimer), false);
+    client._clearTimers();
     assert.equal(timers.size, 0);
   });
 
@@ -227,6 +234,155 @@ test("heartbeat worker sends directly while the normal command queue is delayed 
   workers[0].onmessage?.({ data: "tick" });
   assert.equal(sent.length, 1);
   assert.equal(heartbeatCount, 1);
+});
+
+async function overnightConnection() {
+  let now = Date.UTC(2026, 10, 27, 12);
+  const sent = [];
+  const drops = [];
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    send(packet) {
+      sent.push(JSON.parse(packet).cmd);
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  const { client, timers } = await createClient(
+    "xyzwWebSocket.js",
+    "XyzwWebSocketClient",
+    {
+      Date: class extends Date {
+        static now() {
+          return now;
+        }
+      },
+      WebSocket: Socket,
+    },
+  );
+  client.socket = null;
+  client.onDisconnect = (event) => drops.push(event.reason);
+  client.init();
+  const socket = client.socket;
+  socket.onopen();
+  return {
+    client,
+    socket,
+    sent,
+    drops,
+    advance: (ms) => {
+      now += ms;
+    },
+    check: (isCurrent = () => true) => client.checkLiveness(isCurrent),
+    flush: () => timers.get(client.sendQueueTimer)(),
+  };
+}
+
+test("睡醒后只探测一次，已发探测持续无回包才断开，旧事件不能重复触发重连", async () => {
+  const f = await overnightConnection();
+  f.check();
+  assert.equal(f.client.sendQueue.length, 0);
+  f.advance(8 * 3600_000);
+  f.check();
+  f.check();
+  // Time spent in the send queue gives no information about server reachability.
+  f.advance(60_000);
+  f.check();
+  assert.equal(f.client.sendQueue.length, 1);
+  await f.flush();
+  assert.deepEqual(f.sent, ["system_getdatabundlever"]);
+  f.client.sendHeartbeat();
+  f.advance(10_000);
+  f.check();
+  assert.equal(f.client.connected, true);
+  f.advance(10_000);
+  const unsent = f.client.sendWithPromise("store_purchase", { goodsId: 1 });
+  f.check();
+  await assert.rejects(unsent, (error) => error.notSent === true);
+  assert.equal(f.client.connected, false);
+  f.socket.onclose({ code: 1006 });
+  f.check();
+  assert.deepEqual(f.drops, ["连接检查未收到服务器回包"]);
+  assert.deepEqual(f.sent, ["system_getdatabundlever", "_sys/ack"]);
+});
+
+test("服务器任一回包可证明连接仍在，包括业务错误和排队期间收到的消息", async () => {
+  const f = await overnightConnection();
+  for (const alreadySent of [false, true]) {
+    f.advance(8 * 3600_000);
+    f.check();
+    if (alreadySent) await f.flush();
+    f.socket.onmessage({
+      data: JSON.stringify({ cmd: "other", code: 200400 }),
+    });
+    if (!alreadySent) await f.flush();
+    f.advance(20_000);
+    f.check();
+    assert.equal(f.client.connected, true);
+  }
+  assert.deepEqual(f.sent, ["system_getdatabundlever"]);
+  assert.deepEqual(f.drops, []);
+});
+
+test("探测中再次休眠、切换账号或让出标签页时，旧探测没有断开连接的权限", async () => {
+  const f = await overnightConnection();
+  f.advance(8 * 3600_000);
+  let eligible = true;
+  f.check(() => eligible);
+  await f.flush();
+  f.advance(20_000);
+  eligible = false;
+  f.check(() => false);
+  // A newly eligible foreground session must not inherit the previous probe's timeout.
+  f.check();
+  await f.flush();
+  f.advance(8 * 3600_000);
+  f.check();
+  await f.flush();
+  assert.equal(f.sent.length, 3);
+  assert.ok(f.sent.every((cmd) => cmd === "system_getdatabundlever"));
+  f.client.beforeSend = () => false;
+  f.advance(20_000);
+  f.check();
+  assert.equal(f.client.connected, true);
+  assert.deepEqual(f.drops, []);
+});
+
+test("浏览器已进入关闭状态时可直接交给恢复流程，手动断开的旧客户端保持关闭", async () => {
+  const f = await overnightConnection();
+  f.socket.readyState = 2;
+  f.check();
+  assert.equal(f.client.connected, false);
+  assert.deepEqual(f.drops, ["浏览器连接已关闭"]);
+  const manual = await overnightConnection();
+  manual.client.disconnect();
+  manual.advance(8 * 3600_000);
+  manual.check();
+  assert.deepEqual(manual.drops, []);
+  assert.deepEqual(manual.sent, []);
+});
+
+test("日常连接的发送队列在空闲时停止计时，新命令只唤醒一个处理循环", async () => {
+  const f = await overnightConnection();
+  assert.equal(f.client.sendQueueTimer, null);
+  f.client.send("role_getroleinfo");
+  const first = f.client.sendQueueTimer;
+  assert.ok(first);
+  f.client.send("tower_getinfo");
+  assert.equal(f.client.sendQueueTimer, first);
+  await f.flush();
+  await f.flush();
+  assert.equal(f.client.sendQueueTimer, null);
+  f.client.send("presetteam_getinfo");
+  await f.flush();
+  assert.equal(f.client.sendQueueTimer, null);
+  assert.deepEqual(f.sent, [
+    "role_getroleinfo",
+    "tower_getinfo",
+    "presetteam_getinfo",
+  ]);
 });
 
 test("a handshake without browser callbacks times out and becomes recoverable", async () => {

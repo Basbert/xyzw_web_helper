@@ -635,6 +635,47 @@ test("heartbeats renew only the current tab's lease", async () => {
   );
 });
 
+test("直接建立单号连接也会启动巡检，断网和切号都会使在途探测失效", async () => {
+  const f = await fixture();
+  assert.equal(f.intervals.size, 1);
+  const checks = [];
+  f.clients[0].socket = { readyState: 1 };
+  f.clients[0].checkLiveness = (isCurrent) => checks.push(isCurrent);
+  for (const { fn } of f.intervals.values()) fn();
+  assert.equal(checks[0](), true);
+  f.network.onLine = false;
+  f.listeners.offline();
+  f.network.onLine = true;
+  f.listeners.online();
+  assert.equal(checks[0](), false);
+  assert.equal(checks[1](), true);
+  f.module.selectedTokenId.value = "beta";
+  f.module.selectedTokenId.value = "alpha";
+  assert.equal(checks[1](), false);
+});
+
+test("休眠八小时后，无 Web Locks 的巡检保留旧连接归属，直至其他标签页实际接管", async () => {
+  let now = Date.UTC(2026, 10, 27, 16);
+  const f = await fixture({ now: () => now });
+  const otherTab = await fixture({
+    now: () => now,
+    values: f.values,
+    skipInitial: true,
+  });
+  now += 8 * 60 * 60 * 1000;
+  for (const tab of [otherTab, f]) {
+    tab.store.initConnectionCoordination();
+    for (const { fn } of tab.intervals.values()) fn();
+  }
+  assert.equal(f.clients[0].beforeSend(), true);
+  assert.equal(otherTab.store.isConnectionActiveInAnotherTab("alpha"), false);
+  f.clients[0].onHeartbeat();
+  assert.equal(otherTab.store.isConnectionActiveInAnotherTab("alpha"), true);
+  await otherTab.store.takeOverCrossTabConnection("alpha");
+  assert.equal(f.clients[0].beforeSend(), false);
+  assert.equal(otherTab.clients[0].beforeSend(), true);
+});
+
 test("a different browser tab's connected state is not overwritten when closing locally", async () => {
   const f = await fixture();
   f.values.set(

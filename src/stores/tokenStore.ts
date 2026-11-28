@@ -3571,6 +3571,30 @@ export const useTokenStore = defineStore("tokens", () => {
     { flush: "sync" },
   );
 
+  let foregroundGeneration = 0;
+  const invalidateForeground = () => {
+    foregroundGeneration++;
+  };
+  const checkSelectedConnectionHealth = () => {
+    const id = selectedTokenId.value;
+    const connection = wsConnections.value[id];
+    if (!connection?.client?.socket || connection.status !== "connected")
+      return;
+    const generation = connectionGeneration.get(id);
+    const foreground = foregroundGeneration;
+    toRaw(connection.client).checkLiveness(
+      () =>
+        foreground === foregroundGeneration &&
+        generation === connectionGeneration.get(id) &&
+        id === selectedTokenId.value &&
+        desiredConnections.has(id) &&
+        wsConnections.value[id] === connection &&
+        connection.status === "connected" &&
+        (typeof document === "undefined" ||
+          document.visibilityState === "visible") &&
+        (typeof navigator === "undefined" || navigator.onLine !== false),
+    );
+  };
   const restoreSelectedConnection = () => {
     const tokenId = selectedTokenId.value;
     if (!tokenId || !desiredConnections.has(tokenId)) return;
@@ -3578,8 +3602,9 @@ export const useTokenStore = defineStore("tokens", () => {
     if (connection?.status === "connected") {
       try {
         connection.client?.sendHeartbeat();
+        checkSelectedConnectionHealth();
       } catch (error) {
-        wsLogger.warn("恢复页面时发送心跳失败", error);
+        wsLogger.warn("恢复页面时检查连接失败", error);
       }
     } else {
       connectionRecovery.schedule(tokenId, { reset: true, immediate: true });
@@ -3589,7 +3614,7 @@ export const useTokenStore = defineStore("tokens", () => {
     if (document.visibilityState === "visible") {
       reconcileStaleCrossTabLeases().catch(() => {});
       restoreSelectedConnection();
-    }
+    } else invalidateForeground();
   };
   // A page kept in the browser's back/forward cache keeps its store too.
   const handlePageHide = () => {
@@ -3647,6 +3672,7 @@ export const useTokenStore = defineStore("tokens", () => {
   }
   if (typeof window !== "undefined" && window.addEventListener) {
     window.addEventListener("online", restoreSelectedConnection);
+    window.addEventListener("offline", invalidateForeground);
     window.addEventListener("pagehide", handlePageHide);
     window.addEventListener("pageshow", handlePageShow);
   }
@@ -3656,6 +3682,7 @@ export const useTokenStore = defineStore("tokens", () => {
     }
     if (typeof window !== "undefined" && window.removeEventListener) {
       window.removeEventListener("online", restoreSelectedConnection);
+      window.removeEventListener("offline", invalidateForeground);
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("pageshow", handlePageShow);
       if (storageListener) {
@@ -4023,8 +4050,10 @@ export const useTokenStore = defineStore("tokens", () => {
             wsConnections.value[tokenId].lastRandomSeed = null;
           }
           updateCrossTabConnectionState(tokenId, "connected");
-          if (desiredConnections.has(tokenId))
+          if (desiredConnections.has(tokenId)) {
+            connectionMonitor.startMonitoring();
             connectionRecovery.markConnected(tokenId);
+          }
           releaseConnectionLock(tokenId, "connect");
           if (
             tokenId === selectedToken.value?.id ||
@@ -5450,24 +5479,7 @@ export const useTokenStore = defineStore("tokens", () => {
       monitorTimer = setInterval(() => {
         const now = Date.now();
 
-        // 检查连接超时（超过30秒未活动）
-        Object.entries(wsConnections.value).forEach(([tokenId, connection]) => {
-          const lastActivity =
-            connection.lastMessage?.timestamp || connection.connectedAt;
-          if (lastActivity) {
-            const timeSinceActivity = now - new Date(lastActivity).getTime();
-            if (
-              timeSinceActivity > 30000 &&
-              connection.status === "connected"
-            ) {
-              wsLogger.warn(`检测到连接可能已断开: ${tokenId}`);
-              // 发送心跳检测
-              if (connection.client) {
-                connection.client.sendHeartbeat();
-              }
-            }
-          }
-        });
+        checkSelectedConnectionHealth();
 
         // 清理过期的连接锁（超过10分钟）
         Object.entries(connectionLocks.value).forEach(([tokenId, lock]) => {
@@ -5506,7 +5518,10 @@ export const useTokenStore = defineStore("tokens", () => {
               try {
                 if (
                   liveParsed &&
-                  !isLiveLockLease(liveParsed) &&
+                  // An idle fallback lease is claimable after 120 s, but its
+                  // owner still needs this marker until a tab actually claims it.
+                  liveParsed.action !== "connecting" &&
+                  liveParsed.action !== "connected" &&
                   now - (Number(liveParsed.timestamp) || 0) > 300000
                 ) {
                   localStorage.removeItem(`ws_connection_${tokenId}`);
