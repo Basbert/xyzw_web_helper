@@ -1,4 +1,7 @@
-import { normalizeRoleId } from "./accountIdentity.js";
+import {
+  extractRoleIdFromSessionToken,
+  normalizeRoleId,
+} from "./accountIdentity.js";
 
 /**
  * Extract a verified game roleId from authenticated server responses (never
@@ -9,13 +12,8 @@ export function extractAuthenticatedRoleId(
   { binData = null, serverRoles = null } = {},
 ) {
   if (typeof roleTokenJson === "string" && roleTokenJson.trim()) {
-    try {
-      const parsed = JSON.parse(roleTokenJson);
-      const direct = normalizeRoleId(parsed?.roleId ?? parsed?.role?.roleId);
-      if (direct) return direct;
-    } catch {
-      // Non-JSON token strings do not carry a verified roleId.
-    }
+    const direct = extractRoleIdFromSessionToken(roleTokenJson);
+    if (direct) return direct;
   } else if (roleTokenJson && typeof roleTokenJson === "object") {
     const direct = normalizeRoleId(
       roleTokenJson.roleId ?? roleTokenJson.role?.roleId,

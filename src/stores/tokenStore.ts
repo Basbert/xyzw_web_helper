@@ -5,7 +5,10 @@ import { computed, onScopeDispose, ref, toRaw, watch } from "vue";
 
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { createAccountGameData } from "@/utils/accountGameData";
-import { normalizeRoleId } from "@/utils/accountIdentity.js";
+import {
+  extractRoleIdFromSessionToken,
+  normalizeRoleId,
+} from "@/utils/accountIdentity.js";
 import { g_utils } from "@/utils/bonProtocol";
 import { createConnectionRecovery } from "@/utils/connectionRecovery";
 
@@ -13,6 +16,7 @@ import { gameLogger, tokenLogger, wsLogger } from "@/utils/logger";
 import { generateRandomSeed } from "@/utils/randomSeed";
 import {
   fetchTokenPayloadFromUrl,
+  retryBinLoginForRole,
   scheduleAuthUserRequest,
   setAuthUserRateLimiterCallback,
   transformToken,
@@ -771,129 +775,6 @@ export const useTokenStore = defineStore("tokens", () => {
     }
   };
 
-  const BASE64_ALPHABET =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-  const decodeBase64Text = (value: string): string | null => {
-    const compact = value.replace(/\s+/g, "");
-    if (!compact) return null;
-    const unpadded = compact
-      .replace(/-/g, "+")
-      .replace(/_/g, "/")
-      .replace(/=+$/, "");
-    if (!unpadded || unpadded.length % 4 === 1) return null;
-    if (!/^[A-Z0-9+/]+$/i.test(unpadded)) return null;
-    const padLen = (4 - (unpadded.length % 4)) % 4;
-    const padded = unpadded + "=".repeat(padLen);
-
-    let bytes: Uint8Array;
-    if (typeof atob === "function") {
-      try {
-        const binary = atob(padded);
-        bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i += 1) {
-          bytes[i] = binary.charCodeAt(i);
-        }
-      } catch {
-        return null;
-      }
-    } else {
-      const out: number[] = [];
-      for (let i = 0; i < padded.length; i += 4) {
-        const c0 = BASE64_ALPHABET.indexOf(padded[i]!);
-        const c1 = BASE64_ALPHABET.indexOf(padded[i + 1]!);
-        const c2 =
-          padded[i + 2] === "=" ? -1 : BASE64_ALPHABET.indexOf(padded[i + 2]!);
-        const c3 =
-          padded[i + 3] === "=" ? -1 : BASE64_ALPHABET.indexOf(padded[i + 3]!);
-        if (c0 < 0 || c1 < 0) return null;
-        out.push((c0 << 2) | (c1 >> 4));
-        if (c2 >= 0) out.push(((c1 & 0x0f) << 4) | (c2 >> 2));
-        if (c3 >= 0) out.push(((c2 & 0x03) << 6) | c3);
-      }
-      bytes = new Uint8Array(out);
-    }
-
-    if (typeof TextDecoder === "function") {
-      try {
-        return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-      } catch {
-        // Fall through to Latin-1 decoding.
-      }
-    }
-    let text = "";
-    for (let i = 0; i < bytes.length; i += 1) {
-      text += String.fromCharCode(bytes[i]!);
-    }
-    return text;
-  };
-
-  const extractRoleIdFromSessionToken = (
-    sessionToken: string,
-    depth = 0,
-  ): string | null => {
-    if (depth > 2 || typeof sessionToken !== "string") return null;
-    const trimmed = sessionToken.trim();
-    if (!trimmed) return null;
-
-    const extractFromParsed = (parsed: unknown): string | null => {
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return null;
-      }
-      const record = parsed as Record<string, unknown>;
-      const roleObj =
-        record.role && typeof record.role === "object"
-          ? (record.role as Record<string, unknown>)
-          : null;
-      const direct = normalizeRoleId(record.roleId ?? roleObj?.roleId);
-      if (direct) return direct;
-      for (const nestedKey of ["token", "roleToken", "gameToken"]) {
-        const nested = record[nestedKey];
-        if (typeof nested === "string" && nested.trim() && nested !== trimmed) {
-          const nestedRoleId = extractRoleIdFromSessionToken(nested, depth + 1);
-          if (nestedRoleId) return nestedRoleId;
-        }
-      }
-      return null;
-    };
-
-    try {
-      const parsed = JSON.parse(trimmed);
-      const fromJson = extractFromParsed(parsed);
-      if (fromJson) return fromJson;
-    } catch {
-      // Fall through to JWT / Base64 JSON decoding.
-    }
-
-    const jwtParts = trimmed.split(".");
-    if (jwtParts.length === 3 && jwtParts[1]) {
-      const decodedPayload = decodeBase64Text(jwtParts[1]);
-      if (decodedPayload) {
-        try {
-          const fromJwt = extractFromParsed(JSON.parse(decodedPayload));
-          if (fromJwt) return fromJwt;
-        } catch {
-          // Ignore non-JSON JWT payload.
-        }
-      }
-    }
-
-    const cleanBase64 = trimmed.replace(/^data:.*base64,/, "").trim();
-    if (cleanBase64) {
-      const decoded = decodeBase64Text(cleanBase64);
-      if (decoded && decoded !== trimmed) {
-        try {
-          const fromBase64 = extractFromParsed(JSON.parse(decoded));
-          if (fromBase64) return fromBase64;
-        } catch {
-          // Ignore non-JSON Base64 text.
-        }
-      }
-    }
-
-    return null;
-  };
-
   const runWithStoreWriteLock = <T>(task: () => Promise<T>): Promise<T> => {
     const previous = storeWriteQueue;
     const next = previous.then(task, task);
@@ -1006,6 +887,7 @@ export const useTokenStore = defineStore("tokens", () => {
     expectedToken?: string;
     expectedCreatedAt?: string;
     binData?: ArrayBuffer | null;
+    expectedBinData?: ArrayBuffer;
     binStorage?: CredentialBinStorage;
     deleteOldBinKey?: string | null;
     deleteOldBinWriteToken?: string | null;
@@ -1412,7 +1294,9 @@ export const useTokenStore = defineStore("tokens", () => {
       if (
         (typeof storage.getArrayBuffer !== "function" &&
           typeof storage.getArrayBufferRecord !== "function") ||
-        typeof storage.storeArrayBuffer !== "function"
+        typeof storage.storeArrayBuffer !== "function" ||
+        (options.expectedBinData &&
+          typeof storage.storeArrayBufferIfUnchanged !== "function")
       ) {
         return {
           committed: false as const,
@@ -1433,6 +1317,13 @@ export const useTokenStore = defineStore("tokens", () => {
         hadPreviousRecord = Boolean(previousBin);
       }
       const beforeWriteCheck = checkCommitValidity();
+      if (options.expectedBinData && !hadPreviousRecord) {
+        return {
+          committed: false as const,
+          stale: true,
+          reason: "stale" as const,
+        };
+      }
       if (!beforeWriteCheck.ok) {
         return {
           committed: false as const,
@@ -1456,7 +1347,7 @@ export const useTokenStore = defineStore("tokens", () => {
       };
       let saved = false;
       if (
-        !hasCrossTabWebLocks() &&
+        (options.expectedBinData || !hasCrossTabWebLocks()) &&
         hadPreviousRecord &&
         typeof storage.storeArrayBufferIfUnchanged === "function"
       ) {
@@ -1465,6 +1356,9 @@ export const useTokenStore = defineStore("tokens", () => {
           options.binData,
           {
             expectedBinWriteToken: previousBinWriteToken,
+            ...(options.expectedBinData
+              ? { expectedData: options.expectedBinData }
+              : {}),
             ...(options.expectedVersion !== undefined
               ? {
                   maxExpectedCredentialVersion: startCredVersion,
@@ -2669,16 +2563,24 @@ export const useTokenStore = defineStore("tokens", () => {
       roleIndex: gameToken.roleIndex,
       roleId: gameToken.roleId,
     };
+    const expectedRoleId = normalizeRoleId(refreshInput.roleId);
     const isRefreshStillCurrent = () => {
       const latest = gameTokens.value.find((t) => t.id === tokenId);
       if (!latest) return false;
       if (getCredentialVersion(tokenId) !== startVersion) return false;
       if (latest.token !== startToken) return false;
+      if (expectedRoleId && expectedRoleId !== normalizeRoleId(latest.roleId))
+        return false;
       if (startCreatedAt && latest.createdAt !== startCreatedAt) return false;
       const { hasList, token: persisted } = readPersistedTokenState(tokenId);
       if (hasList && !persisted) return false;
       if (persisted) {
         if (persisted.token !== startToken) return false;
+        if (
+          expectedRoleId &&
+          expectedRoleId !== normalizeRoleId(persisted.roleId)
+        )
+          return false;
         if (startCreatedAt && persisted.createdAt !== startCreatedAt)
           return false;
       }
@@ -2691,6 +2593,7 @@ export const useTokenStore = defineStore("tokens", () => {
       let method: "url" | "combUser" | "bin" | null = null;
       let updates: Partial<TokenData> | null = null;
       let binData: ArrayBuffer | null = null;
+      let expectedBinData: ArrayBuffer | undefined;
       let deleteOldBinKey: string | null = null;
       let deleteOldBinWriteToken: string | null | undefined;
 
@@ -2791,11 +2694,10 @@ export const useTokenStore = defineStore("tokens", () => {
           };
         }
 
-        const token = await transformToken(userToken);
+        let token = await transformToken(userToken);
         if (!isRefreshStillCurrent()) {
           return { status: "stale" };
         }
-        const expectedRoleId = normalizeRoleId(refreshInput.roleId);
         const authenticatedRoleId = extractRoleIdFromSessionToken(token);
         if (usedOldKey) {
           if (
@@ -2818,14 +2720,23 @@ export const useTokenStore = defineStore("tokens", () => {
           authenticatedRoleId &&
           authenticatedRoleId !== expectedRoleId
         ) {
-          wsLogger.error(
-            `BIN 角色身份冲突 [${tokenId}] expected=${expectedRoleId} actual=${authenticatedRoleId}`,
+          const recovered = await retryBinLoginForRole(
+            userToken,
+            expectedRoleId,
+            isRefreshStillCurrent,
           );
-          return {
-            status: "failed",
-            reason: "unavailable",
-            message: "BIN 认证角色与当前账号不一致，已保留原数据",
-          };
+          if (!isRefreshStillCurrent()) return { status: "stale" };
+          if (!recovered) {
+            return {
+              status: "failed",
+              reason: "unavailable",
+              message:
+                "无法用保存的 BIN 确认原角色。请在「添加Token」中重新登录并选择原区服和角色，原账号数据已保留。",
+            };
+          }
+          token = recovered.token;
+          binData = recovered.bin;
+          expectedBinData = userToken;
         }
         method = "bin";
         updates = { token, lastRefreshed: Date.now() };
@@ -2843,6 +2754,7 @@ export const useTokenStore = defineStore("tokens", () => {
         expectedCreatedAt: startCreatedAt,
         updates: updates!,
         binData,
+        expectedBinData,
         deleteOldBinKey,
         deleteOldBinWriteToken,
       });
@@ -2871,7 +2783,7 @@ export const useTokenStore = defineStore("tokens", () => {
             commit.reason === "role_mismatch"
               ? "刷新返回的 Token 对应角色与当前账号不一致，已保留原凭据"
               : commit.reason === "bin_write_failed"
-                ? "迁移本地 BIN 凭据失败，已保留原凭据"
+                ? "保存本地 BIN 凭据失败，已保留原凭据"
                 : commit.reason === "storage_write_failed"
                   ? "保存账号列表到本地存储失败（可能存储空间不足），已保留原凭据"
                   : "更新账号凭据失败",

@@ -811,7 +811,8 @@ const editFormRef = ref(null);
 const editingToken = ref(null);
 const editingSnapshot = ref(null);
 const importMethod = ref("manual");
-const refreshingTokens = ref(new Set());
+const refreshingTokens = ref(new Map());
+const refreshErrors = new Map();
 const connectingTokens = ref(new Set());
 // 从localStorage读取上次的视图模式，默认为列表视图
 const viewMode = ref(localStorage.getItem("tokenViewMode") || "list");
@@ -1021,9 +1022,18 @@ const openshowImportForm = () => {
 };
 
 // 刷新Token
-const refreshToken = async (token) => {
-  refreshingTokens.value.add(token.id);
+const refreshToken = (token) => {
+  const pending = refreshingTokens.value.get(token.id);
+  if (pending) return pending;
+  const request = refreshOneToken(token).finally(() => {
+    refreshingTokens.value.delete(token.id);
+    rateLimitWaiting.value = false;
+  });
+  refreshingTokens.value.set(token.id, request);
+  return request;
+};
 
+const refreshOneToken = async (token) => {
   try {
     const outcome = await tokenStore.refreshTokenManually(token.id);
     if (outcome.status === "unsupported") {
@@ -1075,6 +1085,8 @@ const refreshToken = async (token) => {
       throw new Error(outcome.message || "Token刷新失败");
     }
 
+    refreshErrors.get(token.id)?.destroy();
+    refreshErrors.delete(token.id);
     message.success(
       outcome.method === "combUser"
         ? "combUser Token刷新成功"
@@ -1096,13 +1108,23 @@ const refreshToken = async (token) => {
         );
       }, 500);
     }
+    return true;
   } catch (error) {
     console.error("刷新Token失败:", error);
-    message.error(error.message || "Token刷新失败");
-  } finally {
-    refreshingTokens.value.delete(token.id);
-    // 关闭限流等待提示
-    rateLimitWaiting.value = false;
+    const detail = error.message || "Token刷新失败";
+    const visible = refreshErrors.get(token.id);
+    if (visible) {
+      visible.content = detail;
+    } else {
+      const notice = message.error(detail, {
+        onAfterLeave: () => {
+          if (refreshErrors.get(token.id) === notice)
+            refreshErrors.delete(token.id);
+        },
+      });
+      refreshErrors.set(token.id, notice);
+    }
+    return false;
   }
 };
 
@@ -1600,8 +1622,8 @@ const refreshAllTokens = async () => {
             loadingMessage.content = `正在刷新Token (${i + 1}/${tokensToRefresh.length}): ${token.name}`;
 
             // 调用单个刷新函数（限流器会自动处理等待）
-            await refreshToken(token);
-            successCount++;
+            if (await refreshToken(token)) successCount++;
+            else failCount++;
           } catch (error) {
             console.error(`刷新Token "${token.name}" 失败:`, error);
             failCount++;

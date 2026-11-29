@@ -163,9 +163,9 @@ import { useTokenStore } from "@/stores/tokenStore";
 import {
   buildRoleBin,
   downloadBinFile,
+  getBinPayload,
   getRoleBinFileName,
 } from "@/utils/binFile";
-import { g_utils } from "@/utils/bonProtocol";
 import { encodeHortorLoginPayload } from "@/utils/hortorMobileLogin";
 import { getServerList, getTokenId, transformToken } from "@/utils/token";
 import {
@@ -261,7 +261,7 @@ const addSelectedRole = async (roleInfo: any) => {
   try {
     const newBinBuffer = buildRoleBin(originalBinData.value, roleInfo.serverId);
     const tokenId = getTokenId(newBinBuffer);
-    const roleToken = await transformToken(newBinBuffer);
+    const roleToken = await transformToken(newBinBuffer, roleInfo.roleId);
     const roleName = roleInfo.name || `角色_${roleInfo.roleId}`;
 
     // 刷新indexDB数据库token数据 (保存原始bin)
@@ -620,16 +620,12 @@ const saveAccount = async (arrBuf: ArrayBuffer) => {
   }
   // 尝试解析 bin 文件内容
   try {
-    const binMsg = g_utils.parse(bin.buffer);
-    let binData = binMsg.getData();
-    if (!binData && (binMsg as any)._raw) {
-      console.log("Bin文件 getData() 为空，尝试使用 _raw");
-      binData = { ...(binMsg as any)._raw };
-    }
+    const binData = getBinPayload(bin.buffer);
 
     binDecodedResult.value = JSON.stringify(binData, null, 2);
     originalBinData.value = binData;
   } catch (err: any) {
+    originalBinData.value = null;
     console.error("Bin文件解析失败", err);
     binDecodedResult.value = `Bin文件解析失败: ${err.message || err}`;
   }

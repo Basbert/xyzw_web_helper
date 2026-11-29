@@ -151,9 +151,9 @@ import { useTokenStore } from "@/stores/tokenStore";
 import {
   buildRoleBin,
   downloadBinFile,
+  getBinPayload,
   getRoleBinFileName,
 } from "@/utils/binFile";
-import { g_utils } from "@/utils/bonProtocol";
 import { encodeHortorLoginPayload } from "@/utils/hortorMobileLogin";
 import { getServerList, getTokenId, transformToken } from "@/utils/token";
 import {
@@ -422,11 +422,9 @@ const loadRoles = async (bin: Uint8Array) => {
   }
 
   try {
-    const parsedMessage = g_utils.parse(bin.buffer);
-    const parsedData = parsedMessage.getData() || (parsedMessage as any)._raw;
-    originalBinData.value = parsedData ? { ...parsedData } : null;
-    if (!originalBinData.value) throw new Error("登录凭据解析为空");
+    originalBinData.value = getBinPayload(bin.buffer);
   } catch (error: any) {
+    originalBinData.value = null;
     throw new Error(`登录凭据解析失败：${error.message || error}`);
   }
 };
@@ -454,7 +452,7 @@ const addSelectedRole = async (roleInfo: any) => {
   try {
     const buffer = buildRoleBin(originalBinData.value, roleInfo.serverId);
     const tokenId = getTokenId(buffer);
-    const token = await transformToken(buffer);
+    const token = await transformToken(buffer, roleInfo.roleId);
     const { roleIndex, serverNumber } = getServerInfo(roleInfo.serverId);
     const roleName = roleInfo.name || `角色_${roleInfo.roleId}`;
     const name = (importForm.nameTemplate || "{name}-{index}-{id}")

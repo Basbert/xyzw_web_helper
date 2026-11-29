@@ -1,5 +1,10 @@
 import axios from "axios";
 import { enc, lib, MD5 } from "crypto-js";
+import {
+  extractRoleIdFromSessionToken,
+  normalizeRoleId,
+} from "@/utils/accountIdentity.js";
+import { buildRoleBin, getBinPayload } from "@/utils/binFile";
 import { g_utils } from "@/utils/bonProtocol";
 
 /**
@@ -238,9 +243,13 @@ const assertLoginResponseOk = (message: {
 /**
  * Exchange credential bytes through the shared login limiter and create session metadata.
  * @param {ArrayBuffer} arrayBuffer Imported credential bytes.
+ * @param expectedRoleId Role the user selected in the server list, if any.
  * @returns {Promise<string>} Serialized role token for the WebSocket connection.
  */
-export const transformToken = async (arrayBuffer: ArrayBuffer) => {
+export const transformToken = async (
+  arrayBuffer: ArrayBuffer,
+  expectedRoleId?: string | number,
+) => {
   return authUserRateLimiter.schedule(async () => {
     const res = await axios.post(
       "https://xxz-xyzw.hortorgames.com/login/authuser",
@@ -279,12 +288,22 @@ export const transformToken = async (arrayBuffer: ArrayBuffer) => {
     const sessId = currentTime * 100 + Math.floor(Math.random() * 100);
     const connId = currentTime + Math.floor(Math.random() * 10);
 
-    return JSON.stringify({
+    const token = JSON.stringify({
       ...data,
       sessId,
       connId,
       isRestore: 0,
     });
+    const selected = normalizeRoleId(expectedRoleId);
+    if (selected) {
+      const authenticated = extractRoleIdFromSessionToken(token);
+      if (authenticated && selected !== authenticated) {
+        throw new Error(
+          "登录返回的角色与所选角色不一致，请核对登录账号和区服后重新选择",
+        );
+      }
+    }
+    return token;
   });
 };
 
@@ -308,10 +327,36 @@ export const getServerList = async (arrayBuffer: ArrayBuffer) => {
 
   const msg = g_utils.parse(res.data);
   // console.log("解析结果:", msg);
-  if (msg?.error) assertLoginResponseOk(msg);
+  assertLoginResponseOk(msg);
 
   const data = (msg.getData() ?? {}) as { roles?: Record<string, unknown> };
   return JSON.stringify({
     ...(data.roles ?? {}),
   });
 };
+
+/** Retry once for the unique server-list entry belonging to the saved game role. */
+export async function retryBinLoginForRole(
+  savedBin: ArrayBuffer,
+  expectedRoleId: string,
+  isCurrent: () => boolean,
+) {
+  const roles = JSON.parse(await getServerList(savedBin)) as Record<
+    string,
+    { roleId?: string | number; serverId?: string | number } | null
+  >;
+  const matches = Object.values(roles).filter(
+    (role) => normalizeRoleId(role?.roleId) === expectedRoleId,
+  );
+  if (matches.length !== 1 || !isCurrent()) return null;
+  const serverId = matches[0]?.serverId;
+  if (typeof serverId !== "string" && typeof serverId !== "number") return null;
+  const sid = Number(serverId);
+  if (!Number.isSafeInteger(sid) || sid <= 0) return null;
+
+  const bin = buildRoleBin(getBinPayload(savedBin), sid);
+  const token = await transformToken(bin);
+  return extractRoleIdFromSessionToken(token) === expectedRoleId
+    ? { bin, token }
+    : null;
+}

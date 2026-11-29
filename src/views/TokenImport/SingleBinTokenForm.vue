@@ -104,7 +104,7 @@ import { reactive, ref } from "vue";
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { useTokenStore } from "@/stores/tokenStore";
 import { normalizeRoleId } from "@/utils/accountIdentity";
-import { g_utils } from "@/utils/bonProtocol";
+import { getBinPayload } from "@/utils/binFile";
 import { getServerList, getTokenId, transformToken } from "@/utils/token";
 import {
   extractAuthenticatedRoleId,
@@ -202,8 +202,7 @@ const uploadBin = (binFile: File) => {
       let authenticatedRoleId = extractAuthenticatedRoleId(roleToken);
       if (!authenticatedRoleId) {
         try {
-          const binMsg = g_utils.parse(userToken);
-          const binData = binMsg?.getData?.() || (binMsg as any)?._raw || null;
+          const binData = getBinPayload(userToken);
           const listStr = await getServerList(userToken);
           const serverRoles = listStr ? JSON.parse(listStr) : null;
           authenticatedRoleId = extractAuthenticatedRoleId(roleToken, {

@@ -51,6 +51,7 @@ async function fixture(options = {}) {
           getArrayBuffer: options.getArrayBuffer || (() => {}),
           error: options.idbError,
           storeArrayBuffer() {},
+          storeArrayBufferIfUnchanged: options.storeArrayBufferIfUnchanged,
           deleteArrayBuffer() {},
           clearAll() {},
         }),
@@ -83,6 +84,7 @@ async function fixture(options = {}) {
           options.fetchTokenPayloadFromUrl ||
           (async () => ({ token: "test-token-refreshed-long" })),
         scheduleAuthUserRequest: (callback) => callback(),
+        retryBinLoginForRole: options.retryBinLoginForRole,
         setAuthUserRateLimiterCallback() {},
         transformToken: options.transformToken || (() => {}),
       },
@@ -293,6 +295,87 @@ test("当前掉线账号原地重新导入后用新凭据恢复连接", async ()
   await f.runNext();
   assert.ok(f.clients[1].url.includes("test-token-reimported-long"));
   assert.equal(f.store.getWebSocketStatus("alpha"), "connected");
+});
+
+test("旧连接被拒后自动重选原角色并重连，下次手动刷新直接使用修好的 BIN", async () => {
+  const oldBin = Uint8Array.of(1).buffer;
+  const correctBin = Uint8Array.of(2).buffer;
+  let savedBin = oldBin;
+  let retries = 0;
+  const f = await fixture({
+    getArrayBuffer: async () => savedBin,
+    transformToken: async (bin) =>
+      JSON.stringify({ roleId: bin === oldBin ? 302 : 301, roleToken: "next" }),
+    retryBinLoginForRole: async (bin, roleId, isCurrent) => {
+      assert.equal(bin, oldBin);
+      assert.equal(roleId, "301");
+      assert.ok(isCurrent());
+      retries++;
+      return {
+        token: JSON.stringify({ roleId: 301, roleToken: "restored" }),
+        bin: correctBin,
+      };
+    },
+    storeArrayBufferIfUnchanged: (key, bin, expected) => {
+      assert.equal(key, "alpha");
+      assert.equal(expected.expectedData, savedBin);
+      savedBin = bin;
+      return "stored";
+    },
+  });
+  Object.assign(f.module.gameTokens.value[0], {
+    roleId: 301,
+    importMethod: "bin",
+    remark: "单号日常",
+  });
+  await f.clients[0].listener({ error: "token expired" });
+  assert.equal(f.store.connectionRecoveryStatus.alpha, "waiting");
+  await f.runNext();
+  assert.equal(f.store.connectionRecoveryStatus.alpha, "restored");
+  assert.deepEqual(f.sent, ["role_getroleinfo", "role_getroleinfo"]);
+  assert.equal(f.module.gameTokens.value[0].remark, "单号日常");
+  assert.equal(
+    JSON.parse(f.module.gameTokens.value[0].token).roleToken,
+    "restored",
+  );
+  assert.match(decodeURIComponent(f.clients[1].url), /restored/);
+  assert.equal(savedBin, correctBin);
+  const next = await f.store.refreshTokenManually("alpha");
+  assert.equal(next.status, "refreshed");
+  assert.equal(JSON.parse(next.token.token).roleToken, "next");
+  assert.equal(retries, 1);
+});
+
+test("重选等待期间另一页已更换 BIN 时，保留新 BIN 和原凭据", async () => {
+  const oldBin = Uint8Array.of(1).buffer;
+  const otherTabBin = Uint8Array.of(2).buffer;
+  let savedBin = oldBin;
+  let conditionalWrites = 0;
+  const f = await fixture({
+    skipInitial: true,
+    getArrayBuffer: async () => savedBin,
+    transformToken: async () =>
+      JSON.stringify({ roleId: 302, roleToken: "synthetic" }),
+    retryBinLoginForRole: async () => {
+      savedBin = otherTabBin;
+      return {
+        bin: Uint8Array.of(3).buffer,
+        token: JSON.stringify({ roleId: 301, roleToken: "late" }),
+      };
+    },
+    storeArrayBufferIfUnchanged: (_key, _bin, expected) => {
+      conditionalWrites++;
+      assert.equal(expected.expectedData, oldBin);
+      return expected.expectedData === savedBin ? "stored" : "changed";
+    },
+  });
+  const row = f.module.gameTokens.value[0];
+  Object.assign(row, { roleId: 301, importMethod: "bin" });
+  const originalToken = row.token;
+  assert.equal((await f.store.refreshTokenManually("alpha")).status, "stale");
+  assert.equal(conditionalWrites, 1);
+  assert.equal(f.module.gameTokens.value[0].token, originalToken);
+  assert.equal(savedBin, otherTabBin);
 });
 
 test("switching the selected account cancels the old account's retry", async () => {

@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import * as accountIdentity from "../src/utils/accountIdentity.js";
+import { g_utils } from "../src/utils/bonProtocol.js";
 import { loadModule } from "./helpers/loadModule.js";
+
+const binFile = await loadModule(
+  new URL("../src/utils/binFile.ts", import.meta.url),
+  {
+    "@/utils/bonProtocol": { g_utils },
+  },
+  { ArrayBuffer },
+);
 
 async function loadTokenModule(axiosMock) {
   return loadModule(
     new URL("../src/utils/token.ts", import.meta.url),
     {
       axios: { default: axiosMock },
+      "@/utils/accountIdentity.js": accountIdentity,
+      "@/utils/binFile": binFile,
       "crypto-js": {
         enc: { Hex: "hex" },
         lib: { WordArray: { create: () => ({}) } },
@@ -151,6 +163,8 @@ test("game login and role-list exchanges preserve explicit protocol rejection", 
   const { transformToken, getServerList } = await loadModule(
     new URL("../src/utils/token.ts", import.meta.url),
     {
+      "@/utils/accountIdentity.js": accountIdentity,
+      "@/utils/binFile": binFile,
       axios: {
         default: {
           post: async () => ({
@@ -181,6 +195,91 @@ test("game login and role-list exchanges preserve explicit protocol rejection", 
       message: "登录凭据校验失败：token expired",
       loginErrorReason: "token expired",
     });
+  }
+});
+
+test("读取 BIN 区服后仍能使用原始文件，解码不修改原缓冲区或子视图", () => {
+  for (const codec of ["x", "lx"]) {
+    const body = { serverId: 51, fixture: "test-only" };
+    const original = new Uint8Array(g_utils.encode(body, codec));
+    const wrapped = new Uint8Array(original.length + 4);
+    wrapped.set(original, 2);
+    const subview = wrapped.subarray(2, 2 + original.length);
+    for (const input of [original.buffer.slice(0), subview]) {
+      assert.deepEqual(binFile.getBinPayload(input), body);
+      assert.deepEqual([...new Uint8Array(input)], [...original]);
+      assert.deepEqual(binFile.getBinPayload(input), body);
+    }
+  }
+});
+
+test("选角导入会核对可辨认的认证角色，也兼容未返回角色 ID 的旧格式", async () => {
+  const { transformToken } = await loadTokenModule({
+    post: async () => ({ data: response }),
+  });
+  const buffer = new ArrayBuffer(1);
+  let response = { roleToken: JSON.stringify({ roleId: "301" }) };
+  await assert.rejects(transformToken(buffer, 302), /与所选角色不一致/);
+  assert.equal(
+    JSON.parse(await transformToken(buffer, 301)).roleToken,
+    response.roleToken,
+  );
+  response = { roleToken: "synthetic-opaque-session" };
+  assert.equal(
+    JSON.parse(await transformToken(buffer, 301)).roleToken,
+    response.roleToken,
+  );
+});
+
+test("BIN 重选只认证列表中原角色所在的区服，认证回执还需确认同一角色", async () => {
+  const original = { serverId: 51, fixture: "test-only" };
+  const bin = g_utils.encode(original, "lx");
+  const target = { serverId: "52", roleId: 301 };
+  const other = { serverId: 51, roleId: 302 };
+  let roles = [other, target];
+  let result = { roleId: "301", roleToken: "synthetic-session" };
+  const calls = [];
+  const { retryBinLoginForRole } = await loadTokenModule({
+    post: async (url, data) => {
+      const payload = binFile.getBinPayload(data);
+      calls.push([new URL(url).pathname, payload.serverId]);
+      assert.equal(payload.fixture, original.fixture);
+      return { data: url.endsWith("/serverlist") ? { roles } : result };
+    },
+  });
+  const recover = (isCurrent = () => true) =>
+    retryBinLoginForRole(bin, "301", isCurrent);
+  const recovered = await recover();
+  assert.deepEqual(calls.splice(0), [
+    ["/login/serverlist", 51],
+    ["/login/authuser", 52],
+  ]);
+  assert.equal(binFile.getBinPayload(recovered.bin).serverId, 52);
+  assert.equal(JSON.parse(recovered.token).roleId, "301");
+  assert.equal(binFile.getBinPayload(bin).serverId, 51);
+
+  for (const list of [
+    [other],
+    [target, { ...target, serverId: 53 }],
+    [{ ...target, serverId: null }],
+  ]) {
+    roles = list;
+    assert.equal(await recover(), null);
+    assert.deepEqual(calls.splice(0), [["/login/serverlist", 51]]);
+  }
+  roles = [target];
+  assert.equal(await recover(() => false), null);
+  assert.deepEqual(calls.splice(0), [["/login/serverlist", 51]]);
+  for (const login of [
+    { roleId: "302", roleToken: "synthetic-other" },
+    { roleToken: "synthetic-opaque" },
+  ]) {
+    result = login;
+    assert.equal(await recover(), null);
+    assert.deepEqual(calls.splice(0), [
+      ["/login/serverlist", 51],
+      ["/login/authuser", 52],
+    ]);
   }
 });
 

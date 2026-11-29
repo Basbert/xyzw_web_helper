@@ -18,7 +18,10 @@ function toArrayBuffer(data: BinaryData): ArrayBuffer {
 
 /** Extract the login envelope carried by a BIN file. */
 export function getBinPayload(data: BinaryData): Record<string, any> {
-  const message = g_utils.parse(toArrayBuffer(data));
+  // The game codecs decode in place. Keep the login bytes available for storage and reuse.
+  const bytes =
+    data instanceof ArrayBuffer ? data.slice(0) : toArrayBuffer(data);
+  const message = g_utils.parse(bytes);
   const payload = message.getData() || (message as any)._raw;
   if (!payload || typeof payload !== "object") {
     throw new Error("BIN 登录凭据解析为空");

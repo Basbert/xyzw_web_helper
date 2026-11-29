@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import axios, { AxiosError } from "axios";
+import * as accountIdentity from "../src/utils/accountIdentity.js";
 import { loadModule } from "./helpers/loadModule.js";
 
 // The real Axios request/response pipeline runs with an adapter that never
@@ -8,6 +9,8 @@ import { loadModule } from "./helpers/loadModule.js";
 async function loadTokenModule(client, parse) {
   return loadModule(new URL("../src/utils/token.ts", import.meta.url), {
     axios: { default: client },
+    "@/utils/accountIdentity.js": accountIdentity,
+    "@/utils/binFile": {},
     "crypto-js": {
       enc: { Hex: "hex" },
       lib: { WordArray: { create: () => ({}) } },
