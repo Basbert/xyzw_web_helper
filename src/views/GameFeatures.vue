@@ -164,7 +164,10 @@ const recoveryNote = computed(() => {
   if (credentialRecovery.value === "relogin-required")
     return "游戏登录接口确认凭据已过期。";
   if (credentialRecovery.value === "refresh-unavailable")
-    return "暂时无法自动恢复，可手动重新连接或检查账号设置。";
+    return (
+      tokenStore.getConnectionCredentialRecoveryDetail?.(tokenId) ||
+      "暂时无法自动恢复，可手动重新连接或检查账号设置。"
+    );
   if (state === "waiting") {
     if (connectionStatus.value === "connecting")
       return "正在重新连接助手，请稍候。";

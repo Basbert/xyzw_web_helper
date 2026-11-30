@@ -581,7 +581,9 @@ const accountNotice = computed(() => {
   if (credentialRecovery.value === "refresh-unavailable") {
     return {
       type: "info",
-      text: "暂时无法自动恢复，可手动重新连接或检查账号设置。",
+      text:
+        tokenStore.getConnectionCredentialRecoveryDetail?.(tokenId) ||
+        "暂时无法自动恢复，可手动重新连接或检查账号设置。",
       accountAction: "账号管理",
     };
   }

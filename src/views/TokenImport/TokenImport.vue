@@ -1229,9 +1229,9 @@ const selectToken = async (token, forceReconnect = false) => {
 
   if (result) {
     if (forceReconnect) {
-      message.success(`强制重连：${token.name}`);
+      message.info(`正在强制重连：${token.name}`);
     } else if (isAlreadySelected) {
-      message.success(`重新连接：${token.name}`);
+      message.info(`正在重新连接：${token.name}`);
     } else {
       message.success(`已选择：${token.name}`);
     }

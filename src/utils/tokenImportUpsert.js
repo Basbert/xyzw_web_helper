@@ -128,6 +128,9 @@ async function upsertSingleRole({
       },
     });
     if (!commit?.committed) {
+      if (commit?.reason === "role_mismatch" && commit.message) {
+        throw new Error(commit.message);
+      }
       if (commit?.reason === "bin_storage_unavailable") {
         throw new Error(
           commit?.status === "updated"

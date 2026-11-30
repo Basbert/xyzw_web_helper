@@ -130,6 +130,7 @@
 </template>
 
 <script lang="ts" setup>
+import type { GameRoleVerification } from "@/stores/tokenStore";
 import {
   Close,
   CloudUpload,
@@ -155,7 +156,7 @@ import {
   getRoleBinFileName,
 } from "@/utils/binFile";
 import { encodeHortorLoginPayload } from "@/utils/hortorMobileLogin";
-import { getServerList, getTokenId, transformToken } from "@/utils/token";
+import { getServerList, getTokenId } from "@/utils/token";
 import {
   formatUpsertImportMessage,
   pruneSucceededImportRoles,
@@ -200,6 +201,7 @@ interface PendingRole {
   name: string;
   roleId: string;
   token: string;
+  verifiedRole?: GameRoleVerification;
   server: string;
   roleIndex: number;
   wsUrl: string;
@@ -450,9 +452,14 @@ const addSelectedRole = async (roleInfo: any) => {
   }
   pendingAddCount.value += 1;
   try {
-    const buffer = buildRoleBin(originalBinData.value, roleInfo.serverId);
+    const source = originalBinData.value;
+    const buffer = buildRoleBin(source, roleInfo.serverId);
     const tokenId = getTokenId(buffer);
-    const token = await transformToken(buffer, roleInfo.roleId);
+    const login = await tokenStore.loginSelectedGameRole(
+      buffer,
+      roleInfo.roleId,
+    );
+    if (source !== originalBinData.value) return;
     const { roleIndex, serverNumber } = getServerInfo(roleInfo.serverId);
     const roleName = roleInfo.name || `角色_${roleInfo.roleId}`;
     const name = (importForm.nameTemplate || "{name}-{index}-{id}")
@@ -479,7 +486,7 @@ const addSelectedRole = async (roleInfo: any) => {
     roleList.value.push({
       id: tokenId,
       roleId: roleInfo.roleId,
-      token,
+      ...login,
       name,
       server: `${serverNumber}服`,
       roleIndex,

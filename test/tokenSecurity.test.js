@@ -190,10 +190,14 @@ test("game login and role-list exchanges preserve explicit protocol rejection", 
     { AbortController, setTimeout, clearTimeout },
   );
 
-  for (const exchange of [transformToken, getServerList]) {
+  for (const [exchange, loginEndpoint] of [
+    [transformToken, "authuser"],
+    [getServerList, "serverlist"],
+  ]) {
     await assert.rejects(exchange(new ArrayBuffer(8)), {
       message: "登录凭据校验失败：token expired",
       loginErrorReason: "token expired",
+      loginEndpoint,
     });
   }
 });
@@ -211,24 +215,6 @@ test("读取 BIN 区服后仍能使用原始文件，解码不修改原缓冲区
       assert.deepEqual(binFile.getBinPayload(input), body);
     }
   }
-});
-
-test("选角导入会核对可辨认的认证角色，也兼容未返回角色 ID 的旧格式", async () => {
-  const { transformToken } = await loadTokenModule({
-    post: async () => ({ data: response }),
-  });
-  const buffer = new ArrayBuffer(1);
-  let response = { roleToken: JSON.stringify({ roleId: "301" }) };
-  await assert.rejects(transformToken(buffer, 302), /与所选角色不一致/);
-  assert.equal(
-    JSON.parse(await transformToken(buffer, 301)).roleToken,
-    response.roleToken,
-  );
-  response = { roleToken: "synthetic-opaque-session" };
-  assert.equal(
-    JSON.parse(await transformToken(buffer, 301)).roleToken,
-    response.roleToken,
-  );
 });
 
 test("BIN 重选只认证列表中原角色所在的区服，认证回执还需确认同一角色", async () => {

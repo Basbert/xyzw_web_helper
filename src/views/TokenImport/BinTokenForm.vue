@@ -93,12 +93,13 @@
 </template>
 
 <script lang="ts" setup>
+import type { GameRoleVerification } from "@/stores/tokenStore";
 import { CloudUpload } from "@vicons/ionicons5";
 import { NButton, NForm, NFormItem, NIcon, NInput, useMessage } from "naive-ui";
+
 import PQueue from "p-queue";
 
 import { reactive, ref } from "vue";
-
 import useIndexedDB from "@/hooks/useIndexedDB";
 import { useTokenStore } from "@/stores/tokenStore";
 import {
@@ -107,7 +108,7 @@ import {
   getBinPayload,
   getRoleBinFileName,
 } from "@/utils/binFile";
-import { getServerList, getTokenId, transformToken } from "@/utils/token";
+import { getServerList, getTokenId } from "@/utils/token";
 import {
   formatUpsertImportMessage,
   pruneSucceededImportRoles,
@@ -153,6 +154,7 @@ const roleList = ref<
     name: string;
     roleId: string;
     token: string;
+    verifiedRole?: GameRoleVerification;
     server: string;
     roleIndex?: number;
     wsUrl: string;
@@ -191,9 +193,14 @@ const addSelectedRole = async (roleInfo: any) => {
 
   pendingAddCount.value += 1;
   try {
-    const newBinBuffer = buildRoleBin(originalBinData.value, roleInfo.serverId);
+    const source = originalBinData.value;
+    const newBinBuffer = buildRoleBin(source, roleInfo.serverId);
     const tokenId = getTokenId(newBinBuffer);
-    const roleToken = await transformToken(newBinBuffer, roleInfo.roleId);
+    const login = await tokenStore.loginSelectedGameRole(
+      newBinBuffer,
+      roleInfo.roleId,
+    );
+    if (source !== originalBinData.value) return;
     const roleName = roleInfo.name || `角色_${roleInfo.roleId}`;
 
     // 刷新indexDB数据库token数据 (保存原始bin)
@@ -233,7 +240,7 @@ const addSelectedRole = async (roleInfo: any) => {
     roleList.value.push({
       id: tokenId,
       roleId: roleInfo.roleId,
-      token: roleToken,
+      ...login,
       name: finalName,
       server: `${String(serverNum)}服`,
       roleIndex,

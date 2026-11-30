@@ -98,6 +98,11 @@ declare interface TokenData {
   binVersion?: number;
 }
 
+export interface GameRoleVerification {
+  readonly token: string;
+  readonly roleId: string;
+}
+
 declare interface WebSocketConnection {
   status:
     "connecting" | "connected" | "disconnecting" | "disconnected" | "error";
@@ -119,6 +124,7 @@ declare interface WebSocketConnection {
   credentialRecovery?: {
     version: number;
     status: "refreshing" | "refresh-unavailable" | "relogin-required";
+    reason?: CredentialRefreshFailureReason;
   };
 }
 
@@ -146,7 +152,11 @@ const isTokenExpiredReason = (reason: unknown) =>
   typeof reason === "string" &&
   /^token\s+(?:(?:is|has)\s+)?expired[.!。]?$/i.test(reason.trim());
 
-type CredentialRefreshFailureReason = "login-expired" | "unavailable";
+type CredentialRefreshFailureReason =
+  "login-expired" | "unavailable" | "role-unconfirmed";
+
+const roleUnconfirmedMessage =
+  "已取得新凭据，但游戏连接未能确认是原角色，已保留原账号和设置。";
 
 const getCredentialRefreshFailureReason = (
   error: unknown,
@@ -154,11 +164,14 @@ const getCredentialRefreshFailureReason = (
   if (typeof error !== "object" || error === null) return;
   const requestError = error as {
     loginErrorReason?: unknown;
+    loginEndpoint?: string;
     status?: number;
     response?: { status?: number };
   };
   if (isTokenExpiredReason(requestError.loginErrorReason))
-    return "login-expired";
+    return requestError.loginEndpoint === "authuser"
+      ? "login-expired"
+      : "unavailable";
   const status = requestError.status ?? requestError.response?.status;
   if (status === 401 || status === 403 || status === 404 || status === 410)
     return "unavailable";
@@ -177,6 +190,9 @@ const isConnectionTokenRejection = (message: ProtoMsg) => {
     (typeof command === "string" && command.toLowerCase().startsWith("_sys/"))
   );
 };
+
+const gameWebSocketUrl = (token: string) =>
+  `wss://xxz-xyzw.hortorgames.com/agent?p=${encodeURIComponent(token)}&e=x&lang=chinese`;
 
 class ConnectionLeaseTimeoutError extends Error {
   constructor() {
@@ -888,6 +904,7 @@ export const useTokenStore = defineStore("tokens", () => {
     expectedCreatedAt?: string;
     binData?: ArrayBuffer | null;
     expectedBinData?: ArrayBuffer;
+    verifiedRole?: GameRoleVerification;
     binStorage?: CredentialBinStorage;
     deleteOldBinKey?: string | null;
     deleteOldBinWriteToken?: string | null;
@@ -896,7 +913,10 @@ export const useTokenStore = defineStore("tokens", () => {
   }
 
   interface CommitRoleUpsertOptions {
-    role: Partial<TokenData> & Pick<TokenData, "name" | "token">;
+    role: Partial<TokenData> &
+      Pick<TokenData, "name" | "token"> & {
+        verifiedRole?: GameRoleVerification;
+      };
     needsBin?: boolean;
     hasValidCombUser?: boolean;
     findExisting?: (
@@ -970,10 +990,16 @@ export const useTokenStore = defineStore("tokens", () => {
     return serverMatch || sameRoleTokens[0] || null;
   };
 
+  const verifiedGameRoles = new WeakSet<GameRoleVerification>();
+  const incomingRoleId = (token: string, verified?: GameRoleVerification) =>
+    verified?.token === token && verifiedGameRoles.has(verified)
+      ? verified.roleId
+      : extractRoleIdFromSessionToken(token);
+
   const applyTokenUpdate = (
     tokenId: string,
     updates: Partial<TokenData>,
-    options: { bumpBin?: boolean } = {},
+    options: { bumpBin?: boolean; verifiedRole?: GameRoleVerification } = {},
   ):
     | { ok: true; token: TokenData; binRestorePaused?: boolean }
     | {
@@ -996,7 +1022,7 @@ export const useTokenStore = defineStore("tokens", () => {
       existingBackupBeforeUpdate?.roleId ||
       null;
     const parsedIncomingRoleId = tokenChanged
-      ? extractRoleIdFromSessionToken(updates.token!)
+      ? incomingRoleId(updates.token!, options.verifiedRole)
       : null;
     const explicitIncomingRoleId = normalizeRoleId(updates.roleId);
     if (tokenChanged && targetRoleId) {
@@ -1133,8 +1159,9 @@ export const useTokenStore = defineStore("tokens", () => {
           normalizeRoleId(latest.roleId) ||
           pendingBinRestoreBackups.get(tokenId)?.roleId ||
           null;
-        const parsedIncomingRoleId = extractRoleIdFromSessionToken(
+        const parsedIncomingRoleId = incomingRoleId(
           options.updates.token,
+          options.verifiedRole,
         );
         const explicitIncomingRoleId = normalizeRoleId(options.updates.roleId);
         if (
@@ -1432,6 +1459,7 @@ export const useTokenStore = defineStore("tokens", () => {
 
     const applyResult = applyTokenUpdate(tokenId, options.updates, {
       bumpBin: binWritten,
+      verifiedRole: options.verifiedRole,
     });
     if (!applyResult.ok) {
       const binRolledBack = await rollbackBin();
@@ -1518,7 +1546,7 @@ export const useTokenStore = defineStore("tokens", () => {
   const commitRoleUpsert = async (options: CommitRoleUpsertOptions) => {
     return withStoreWriteLease(async (isActive) => {
       syncGameTokensFromStorage();
-      const role = options.role;
+      const { verifiedRole, ...role } = options.role;
       const needsBin = Boolean(options.needsBin);
       const storage: CredentialBinStorage = options.binStorage ?? {
         getArrayBuffer,
@@ -1536,6 +1564,23 @@ export const useTokenStore = defineStore("tokens", () => {
             role,
             selectedTokenId.value,
           );
+      if (verifiedRole) {
+        const observed = incomingRoleId(role.token, verifiedRole);
+        const existingRoleId = normalizeRoleId(existing?.roleId);
+        if (
+          !observed ||
+          observed !== normalizeRoleId(role.roleId) ||
+          (existingRoleId && observed !== existingRoleId)
+        ) {
+          return {
+            committed: false as const,
+            stale: false,
+            status: existing ? ("updated" as const) : ("added" as const),
+            reason: "role_mismatch" as const,
+            message: "确认的游戏角色与当前账号不一致，已保留原凭据",
+          };
+        }
+      }
 
       if (existing) {
         let freshBin: ArrayBuffer | null = null;
@@ -1597,6 +1642,7 @@ export const useTokenStore = defineStore("tokens", () => {
           existing.id,
           {
             updates,
+            verifiedRole,
             binData: needsBin ? freshBin : null,
             binStorage: storage,
             deleteOldBinKey: tempBinKey,
@@ -2594,8 +2640,22 @@ export const useTokenStore = defineStore("tokens", () => {
       let updates: Partial<TokenData> | null = null;
       let binData: ArrayBuffer | null = null;
       let expectedBinData: ArrayBuffer | undefined;
+      let verifiedRole: GameRoleVerification | undefined;
       let deleteOldBinKey: string | null = null;
       let deleteOldBinWriteToken: string | null | undefined;
+      const verifyRefreshRole = async (token: string) => {
+        const status = getWebSocketStatus(tokenId);
+        if (
+          !isRefreshStillCurrent() ||
+          status === "connected" ||
+          status === "connecting" ||
+          checkCrossTabConnection(tokenId) ||
+          (options.respectCooldown && !shouldKeepRecovering(tokenId))
+        )
+          return undefined;
+        const observed = await verifyGameRole(token);
+        return observed?.roleId === expectedRoleId ? observed : undefined;
+      };
 
       if (refreshInput.importMethod === "url" && refreshInput.sourceUrl) {
         const data = await scheduleAuthUserRequest(async () => {
@@ -2645,6 +2705,18 @@ export const useTokenStore = defineStore("tokens", () => {
         );
         if (!isRefreshStillCurrent()) {
           return { status: "stale" };
+        }
+        const claimed = extractRoleIdFromSessionToken(refreshed.token);
+        if (expectedRoleId && claimed && claimed !== expectedRoleId) {
+          verifiedRole = await verifyRefreshRole(refreshed.token);
+          if (!isRefreshStillCurrent()) return { status: "stale" };
+          if (!verifiedRole) {
+            return {
+              status: "failed",
+              reason: "role-unconfirmed",
+              message: roleUnconfirmedMessage,
+            };
+          }
         }
         method = "combUser";
         updates = {
@@ -2720,23 +2792,31 @@ export const useTokenStore = defineStore("tokens", () => {
           authenticatedRoleId &&
           authenticatedRoleId !== expectedRoleId
         ) {
-          const recovered = await retryBinLoginForRole(
-            userToken,
-            expectedRoleId,
-            isRefreshStillCurrent,
-          );
+          verifiedRole = await verifyRefreshRole(token);
           if (!isRefreshStillCurrent()) return { status: "stale" };
-          if (!recovered) {
-            return {
-              status: "failed",
-              reason: "unavailable",
-              message:
-                "无法用保存的 BIN 确认原角色。请在「添加Token」中重新登录并选择原区服和角色，原账号数据已保留。",
-            };
+          if (!verifiedRole) {
+            // The first exchange returned a credential. A rejection while looking
+            // up or retrying a different server selector is not proof it expired.
+            const recovered = await retryBinLoginForRole(
+              userToken,
+              expectedRoleId,
+              isRefreshStillCurrent,
+            ).catch((error) => {
+              if (getCredentialRefreshFailureReason(error)) return null;
+              throw error;
+            });
+            if (!isRefreshStillCurrent()) return { status: "stale" };
+            if (!recovered) {
+              return {
+                status: "failed",
+                reason: "role-unconfirmed",
+                message: roleUnconfirmedMessage,
+              };
+            }
+            token = recovered.token;
+            binData = recovered.bin;
+            expectedBinData = userToken;
           }
-          token = recovered.token;
-          binData = recovered.bin;
-          expectedBinData = userToken;
         }
         method = "bin";
         updates = { token, lastRefreshed: Date.now() };
@@ -2755,6 +2835,7 @@ export const useTokenStore = defineStore("tokens", () => {
         updates: updates!,
         binData,
         expectedBinData,
+        verifiedRole,
         deleteOldBinKey,
         deleteOldBinWriteToken,
       });
@@ -2778,10 +2859,13 @@ export const useTokenStore = defineStore("tokens", () => {
         }
         return {
           status: "failed",
-          reason: "unavailable",
+          reason:
+            commit.reason === "role_mismatch"
+              ? "role-unconfirmed"
+              : "unavailable",
           message:
             commit.reason === "role_mismatch"
-              ? "刷新返回的 Token 对应角色与当前账号不一致，已保留原凭据"
+              ? roleUnconfirmedMessage
               : commit.reason === "bin_write_failed"
                 ? "保存本地 BIN 凭据失败，已保留原凭据"
                 : commit.reason === "storage_write_failed"
@@ -2971,6 +3055,66 @@ export const useTokenStore = defineStore("tokens", () => {
         error: `解析失败：${getErrorMessage(error)}`,
       };
     }
+  };
+
+  // In a disputed login, read the character of this exact session before saving it.
+  const verifyGameRole = async (token: string) => {
+    const client = new XyzwWebSocketClient({
+      url: gameWebSocketUrl(resolveActualTokenString(token)),
+      utils: g_utils,
+      heartbeatMs: 5000,
+    });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const id = await new Promise<string | null>((resolve) => {
+        timeout = setTimeout(() => resolve(null), 8000);
+        client.onConnect = async () => {
+          try {
+            const body = (await client.getRoleInfo()) as
+              { role?: { roleId?: string | number } } | undefined;
+            resolve(normalizeRoleId(body?.role?.roleId));
+          } catch {
+            resolve(null);
+          }
+        };
+        client.onDisconnect = () => resolve(null);
+        client.onError = () => resolve(null);
+        client.setMessageListener((message: ProtoMsg) => {
+          if (isConnectionTokenRejection(message)) resolve(null);
+        });
+        client.init();
+      });
+      if (!id) return undefined;
+      const verified = Object.freeze({ token, roleId: id });
+      verifiedGameRoles.add(verified);
+      return verified;
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timeout);
+      client.disconnect();
+    }
+  };
+
+  const loginSelectedGameRole = async (
+    bin: ArrayBuffer,
+    roleId: string | number,
+  ) => {
+    const token = await transformToken(bin);
+    const expected = normalizeRoleId(roleId);
+    const claimed = extractRoleIdFromSessionToken(token);
+    if (!expected || !claimed || claimed === expected) return { token };
+
+    const verifiedRole = await verifyGameRole(token);
+    if (!verifiedRole) {
+      throw new Error("已换到登录凭据，暂时没能核实实际角色，请稍后重试");
+    }
+    if (verifiedRole.roleId !== expected) {
+      throw new Error(
+        "游戏实际登录的角色与所选角色不一致，请核对区服和角色序号",
+      );
+    }
+    return { token, verifiedRole };
   };
 
   const importBase64Token = (
@@ -3382,12 +3526,18 @@ export const useTokenStore = defineStore("tokens", () => {
   const desiredConnections = new Set<string>();
   const connectionGeneration = new Map<string, number>();
   const connectionRecoveryStatus = ref<Record<string, string>>({});
-  const getConnectionCredentialRecovery = (tokenId: string) => {
+  const getCredentialRecoveryEntry = (tokenId: string) => {
     const recovery = wsConnections.value[tokenId]?.credentialRecovery;
     return recovery && recovery.version === getCredentialVersion(tokenId)
-      ? recovery.status
+      ? recovery
       : undefined;
   };
+  const getConnectionCredentialRecovery = (tokenId: string) =>
+    getCredentialRecoveryEntry(tokenId)?.status;
+  const getConnectionCredentialRecoveryDetail = (tokenId: string) =>
+    getCredentialRecoveryEntry(tokenId)?.reason === "role-unconfirmed"
+      ? roleUnconfirmedMessage
+      : undefined;
   const shouldKeepRecovering = (tokenId: string) => {
     const status = wsConnections.value[tokenId]?.status;
     const credentialRecovery = getConnectionCredentialRecovery(tokenId);
@@ -3761,7 +3911,7 @@ export const useTokenStore = defineStore("tokens", () => {
         }
       }
       // 6. 构建WebSocket URL
-      const baseWsUrl = `wss://xxz-xyzw.hortorgames.com/agent?p=${encodeURIComponent(actualToken)}&e=x&lang=chinese`;
+      const baseWsUrl = gameWebSocketUrl(actualToken);
 
       const wsUrl = customWsUrl || baseWsUrl;
       const safeWsUrl = wsUrl.split("?")[0];
@@ -3859,7 +4009,9 @@ export const useTokenStore = defineStore("tokens", () => {
 
         const reason = outcome.status === "failed" ? outcome.reason : undefined;
         const refreshUnavailable =
-          outcome.status === "unsupported" || reason === "unavailable";
+          outcome.status === "unsupported" ||
+          reason === "unavailable" ||
+          reason === "role-unconfirmed";
         // A handshake alone cannot identify an authentication failure.
         if (
           !confirmedRejection &&
@@ -3883,6 +4035,7 @@ export const useTokenStore = defineStore("tokens", () => {
           connection.credentialRecovery = {
             version: credentialVersion,
             status: recoveryStatus,
+            reason,
           };
           connection.status = "disconnected";
           connectionRecovery.cancel(tokenId);
@@ -5913,6 +6066,7 @@ export const useTokenStore = defineStore("tokens", () => {
     addToken,
     commitNewToken,
     commitRoleUpsert,
+    loginSelectedGameRole,
     updateToken,
     commitMetadataUpdate,
     commitCredentialUpdate,
@@ -5934,6 +6088,7 @@ export const useTokenStore = defineStore("tokens", () => {
     closeWebSocketConnectionIfCurrent,
     getWebSocketStatus,
     getConnectionCredentialRecovery,
+    getConnectionCredentialRecoveryDetail,
     isConnectionActiveInAnotherTab,
     reconcileStaleCrossTabLeases,
     takeOverCrossTabConnection,

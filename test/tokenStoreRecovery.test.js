@@ -89,8 +89,9 @@ async function fixture(options = {}) {
         transformToken: options.transformToken || (() => {}),
       },
       "@/utils/wechatForceLogout": {
-        refreshTokenFromCombUser() {},
-        roleIndexFromServerId() {},
+        refreshTokenFromCombUser:
+          options.refreshTokenFromCombUser || (() => {}),
+        roleIndexFromServerId: () => 0,
       },
       "@/utils/xyzwWebSocket": {
         XyzwWebSocketClient: class {
@@ -113,6 +114,10 @@ async function fixture(options = {}) {
           }
           sendHeartbeat() {
             sent.push("heartbeat");
+          }
+          async getRoleInfo() {
+            this.roleRead = true;
+            return options.getRoleInfo?.(this.url);
           }
         },
       },
@@ -338,7 +343,8 @@ test("旧连接被拒后自动重选原角色并重连，下次手动刷新直�
     JSON.parse(f.module.gameTokens.value[0].token).roleToken,
     "restored",
   );
-  assert.match(decodeURIComponent(f.clients[1].url), /restored/);
+  assert.equal(f.clients[1].roleRead, true);
+  assert.match(decodeURIComponent(f.clients[2].url), /restored/);
   assert.equal(savedBin, correctBin);
   const next = await f.store.refreshTokenManually("alpha");
   assert.equal(next.status, "refreshed");
@@ -376,6 +382,108 @@ test("重选等待期间另一页已更换 BIN 时，保留新 BIN 和原凭据"
   assert.equal(conditionalWrites, 1);
   assert.equal(f.module.gameTokens.value[0].token, originalToken);
   assert.equal(savedBin, otherTabBin);
+});
+
+test("隔夜恢复用实际游戏角色核对扫码凭据，真实角色匹配才更新并重连", async () => {
+  for (const actual of [301, 302]) {
+    const fresh = JSON.stringify({
+      roleId: 302,
+      roleToken: "test-fresh-session",
+    });
+    const f = await fixture({
+      refreshTokenFromCombUser: async () => ({
+        token: fresh,
+        role: { roleId: 301, serverId: 55 },
+      }),
+      getRoleInfo: async () => ({ role: { roleId: actual } }),
+    });
+    const row = f.module.gameTokens.value[0];
+    Object.assign(row, {
+      roleId: 301,
+      importMethod: "wxQrcode",
+      combUser: { fixture: true },
+      remark: "原备注",
+    });
+    const original = row.token;
+
+    await f.clients[0].listener({ error: "token expired" });
+    assert.equal(f.clients[1].roleRead, true);
+    matchProbeSession(f.clients[1], fresh);
+    if (actual === 301) {
+      const saved = f.module.gameTokens.value[0];
+      assert.equal(saved.id, "alpha");
+      assert.equal(saved.remark, "原备注");
+      assert.equal(saved.token, fresh);
+      assert.equal(saved.roleId, 301);
+      await f.runNext();
+      assert.equal(f.store.getWebSocketStatus("alpha"), "connected");
+      matchProbeSession(f.clients[2], fresh);
+      assert.deepEqual(f.sent, ["role_getroleinfo", "role_getroleinfo"]);
+    } else {
+      assert.equal(f.clients.length, 2);
+      assert.equal(
+        f.store.getConnectionCredentialRecovery("alpha"),
+        "refresh-unavailable",
+      );
+      assert.match(
+        f.store.getConnectionCredentialRecoveryDetail("alpha"),
+        /已取得新凭据/,
+      );
+      assert.equal(f.module.gameTokens.value[0].token, original);
+    }
+  }
+});
+
+function matchProbeSession(client, token) {
+  assert.equal(new URL(client.url).searchParams.get("p"), token);
+}
+
+test("重新扫码时用已复核的角色原地更新，凭据变更后原复核结果失效", async () => {
+  let auth = JSON.stringify({ roleId: 302, roleToken: "test-fresh-session" });
+  let actual = 302;
+  const f = await fixture({
+    skipInitial: true,
+    transformToken: async () => auth,
+    getRoleInfo: async () => ({ role: { roleId: actual } }),
+  });
+  const bin = Uint8Array.of(1).buffer;
+  const row = f.module.gameTokens.value[0];
+  Object.assign(row, { roleId: 301, remark: "原备注" });
+  await assert.rejects(
+    f.store.loginSelectedGameRole(bin, 301),
+    /实际登录的角色与所选角色不一致/,
+  );
+  actual = 301;
+  const login = await f.store.loginSelectedGameRole(bin, 301);
+  assert.equal(login.token, auth);
+  const role = {
+    id: "new-id",
+    name: "new name",
+    roleId: 301,
+    importMethod: "wxQrcode",
+    ...login,
+  };
+  const wrong = await f.store.commitRoleUpsert({
+    role: {
+      ...role,
+      token: JSON.stringify({ roleId: 302, roleToken: "test-unknown" }),
+    },
+  });
+  assert.equal(wrong.reason, "role_mismatch");
+  const saved = await f.store.commitRoleUpsert({ role });
+  assert.equal(saved.committed, true);
+  assert.equal(saved.tokenId, "alpha");
+  assert.equal(saved.token.remark, "原备注");
+  assert.equal(saved.token.token, auth);
+  assert.equal(Object.hasOwn(saved.token, "verifiedRole"), false);
+  for (const response of [
+    { roleId: 301, roleToken: "test-match" },
+    { roleToken: "test-opaque" },
+  ]) {
+    auth = JSON.stringify(response);
+    assert.equal((await f.store.loginSelectedGameRole(bin, 301)).token, auth);
+  }
+  assert.equal(f.clients.length, 2);
 });
 
 test("switching the selected account cancels the old account's retry", async () => {
@@ -1024,6 +1132,7 @@ test("游戏登录接口明确返回登录凭据过期时提示重新登录", as
     transformToken: async () => {
       throw Object.assign(new Error("登录凭据校验失败：token expired"), {
         loginErrorReason: "token expired",
+        loginEndpoint: "authuser",
       });
     },
   });
@@ -1035,6 +1144,34 @@ test("游戏登录接口明确返回登录凭据过期时提示重新登录", as
   );
   assert.equal(f.timers.size, 0);
   assert.equal(f.module.gameTokens.value.length, 2);
+});
+
+test("BIN 已换到新凭据时，后续查询角色列表报过期不要求重新扫码", async () => {
+  const f = await fixture({
+    getArrayBuffer: async () => Uint8Array.of(1).buffer,
+    transformToken: async () =>
+      JSON.stringify({ roleId: 302, roleToken: "synthetic-session" }),
+    retryBinLoginForRole: async () => {
+      throw Object.assign(new Error("登录凭据校验失败：token expired"), {
+        loginErrorReason: "token expired",
+        loginEndpoint: "serverlist",
+      });
+    },
+  });
+  Object.assign(f.module.gameTokens.value[0], {
+    roleId: 301,
+    importMethod: "bin",
+  });
+  await f.clients[0].listener({ error: "token expired" });
+  assert.equal(
+    f.store.getConnectionCredentialRecovery("alpha"),
+    "refresh-unavailable",
+  );
+  assert.match(
+    f.store.getConnectionCredentialRecoveryDetail("alpha"),
+    /已取得新凭据/,
+  );
+  assert.equal(f.module.gameTokens.value[0].token, "test-token-alpha-long");
 });
 
 test("连续握手失败时，暂时无法换取凭据后还能再次刷新", async () => {
