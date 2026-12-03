@@ -1384,6 +1384,7 @@ test("Fix #12: BatchDailyTasks ensureConnection aborts without reconnecting when
       "@/components/BatchDaily/BatchGroupManageModal.vue": { default: {} },
       "@/components/BatchDaily/BatchHelperModals.vue": { default: {} },
       "@/components/BatchDaily/BatchLogPanel.vue": { default: {} },
+      "@/components/Daily/DailyTaskFollowUps.vue": { default: {} },
       "@/components/BatchDaily/BatchScheduleModals.vue": { default: {} },
       "@/components/BatchDaily/BatchTemplateModals.vue": { default: {} },
       "@/components/BatchDaily/BatchWarGuessModal.vue": { default: {} },

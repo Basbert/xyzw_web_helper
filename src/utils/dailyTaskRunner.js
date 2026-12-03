@@ -28,6 +28,44 @@ const taskLabels = {
   13: "竞技场战斗",
   14: "收获盐罐",
 };
+
+const goalSettings = {
+  4: "payRecruit",
+  5: "claimHangUp",
+  7: "openBox",
+  12: "blackMarketPurchase",
+  13: "arenaEnable",
+  14: "claimBottle",
+};
+
+const noActionNeeded = {
+  system_signinreward: [400190],
+  legion_signin: [2300070, 2300190],
+  discount_claimreward: [1000020],
+  card_claimreward: [1400010, 1000020, 12000116],
+  mail_claimallattachment: [3500020],
+  collection_claimfreereward: [12000116, 1000020],
+  activity_recyclewarorderrewardclaim: [3500020],
+};
+
+const skippedStep = Symbol("skipped daily step");
+const deferredDetail = Symbol("deferred daily step");
+const defer = (detail) => ({ [deferredDetail]: detail });
+const serverErrorCode = (error) =>
+  Number(/服务器错误:\s*(\d+)\b/.exec(error?.message)?.[1]);
+
+function addFollowUp(items, name, detail) {
+  if (!items.has(name)) items.set(name, new Set());
+  items.get(name).add(detail);
+}
+
+function listFollowUps(items) {
+  return Array.from(items, ([name, details]) => ({
+    name,
+    detail: Array.from(details).join(" "),
+  }));
+}
+
 const getTodayBossId = (dailyTime) => {
   const DAY_BOSS_MAP = [9904, 9905, 9901, 9902, 9903, 9904, 9905]; // 周日~周六
   const dayOfWeek = new Date((dailyTime + 8 * 60 * 60) * 1000).getUTCDay();
@@ -173,6 +211,11 @@ export class DailyTaskRunner {
         );
       return result;
     } catch (error) {
+      if (noActionNeeded[cmd]?.includes(serverErrorCode(error))) {
+        if (description)
+          this.log(`${description} - 无需处理: ${error.message}`);
+        return skippedStep;
+      }
       if (description) {
         const token = this.tokenStore.gameTokens.find((t) => t.id === tokenId);
         const tokenName = token?.name || tokenId;
@@ -364,6 +407,14 @@ export class DailyTaskRunner {
       this.connection = connection;
       try {
         return await this.runTasks(tokenId, callbacks, runSettings);
+      } catch (error) {
+        error.dailyFollowUps ??= [
+          {
+            name: "读取本轮任务",
+            detail: "请检查连接和设置，再读取服务器任务列表。",
+          },
+        ];
+        throw error;
       } finally {
         connection.stop();
         this.connection = null;
@@ -412,6 +463,7 @@ export class DailyTaskRunner {
       !Number.isFinite(stamp) || stamp < roleData.dailyTask.dailyTime;
 
     const taskList = [];
+    const followUps = new Map();
 
     // 1. 基础任务
     if (!isTaskCompleted(2)) {
@@ -547,11 +599,12 @@ export class DailyTaskRunner {
               sleep: this.sleep,
               delay: 0,
             });
-            return result.remaining === 0;
+            if (result.remaining)
+              return defer(`服务器仍有 ${result.remaining} 个加钟槽位未补满。`);
           } catch (error) {
             if (!error.hangUpStateUnavailable) throw error;
             this.log(`${error.message}，加钟保留待继续`, "warning");
-            return false;
+            return defer("服务器未提供完整的槽位或时间，请核对挂机加钟。");
           }
         },
       });
@@ -695,6 +748,13 @@ export class DailyTaskRunner {
                 }
               }
             }
+            if ((confirmedStopped || stopAttempted) && !startConfirmed) {
+              addFollowUp(
+                followUps,
+                "检查盐罐计时",
+                "本轮未确认盐罐重新开始计时，请在游戏内核对。",
+              );
+            }
           }
 
           this.throwIfInterrupted();
@@ -722,6 +782,7 @@ export class DailyTaskRunner {
           log: (text, type) => this.log(text, type),
           refreshRole: () => this.refreshServerRole(tokenId),
           goalReached: () => isTaskCompleted(13),
+          defer,
           prepareBattle: async () => {
             if (!(await this.ensureBattleVersionForCombat(tokenId)))
               return false;
@@ -745,13 +806,13 @@ export class DailyTaskRunner {
       targetFormation,
       formationLabel,
     ) => {
-      const state = combatGroupStatus.get(groupKey);
-      if (state === "ready") return true;
-      if (state === "deferred") return false;
+      if (combatGroupStatus.has(groupKey))
+        return combatGroupStatus.get(groupKey);
 
       if (!(await this.ensureBattleVersionForCombat(tokenId))) {
-        combatGroupStatus.set(groupKey, "deferred");
-        return false;
+        const detail = "未取得战斗版本号，本轮未发起挑战。";
+        combatGroupStatus.set(groupKey, detail);
+        return detail;
       }
       try {
         await this.switchToFormationIfNeeded(
@@ -759,11 +820,11 @@ export class DailyTaskRunner {
           targetFormation,
           formationLabel,
         );
-        combatGroupStatus.set(groupKey, "ready");
-        return true;
+        combatGroupStatus.set(groupKey, null);
+        return null;
       } catch (error) {
         if (error?.interrupted) throw error;
-        combatGroupStatus.set(groupKey, "deferred");
+        combatGroupStatus.set(groupKey, "未能切换到设定阵容，后续挑战已跳过。");
         throw error;
       }
     };
@@ -778,61 +839,41 @@ export class DailyTaskRunner {
         0,
       );
 
-      if (remainingLegionBoss > 0) {
+      for (let i = 0; i < remainingLegionBoss; i++) {
         taskList.push({
-          name: "军团BOSS阵容检查",
-          checkOnly: true,
-          execute: () =>
-            prepareCombatGroup(
+          name: `军团BOSS ${i + 1}/${remainingLegionBoss}`,
+          followUpName: "军团BOSS",
+          execute: async () => {
+            const detail = await prepareCombatGroup(
               "legionBoss",
               settings.bossFormation,
               "BOSS阵容",
-            ),
+            );
+            if (detail) return defer(detail);
+            return this.executeGameCommand(
+              tokenId,
+              "fight_startlegionboss",
+              {},
+              `军团BOSS ${i + 1}`,
+              12000,
+            );
+          },
         });
-        for (let i = 0; i < remainingLegionBoss; i++) {
-          taskList.push({
-            name: `军团BOSS ${i + 1}/${remainingLegionBoss}`,
-            execute: async () => {
-              if (
-                !(await prepareCombatGroup(
-                  "legionBoss",
-                  settings.bossFormation,
-                  "BOSS阵容",
-                ))
-              )
-                return false;
-              return this.executeGameCommand(
-                tokenId,
-                "fight_startlegionboss",
-                {},
-                `军团BOSS ${i + 1}`,
-                12000,
-              );
-            },
-          });
-        }
       }
     }
 
     const todayBossId = getTodayBossId(roleData.dailyTask.dailyTime);
-    taskList.push({
-      name: "每日BOSS阵容检查",
-      checkOnly: true,
-      execute: () =>
-        prepareCombatGroup("dailyBoss", settings.bossFormation, "BOSS阵容"),
-    });
     for (let i = 0; i < 3; i++) {
       taskList.push({
         name: `每日BOSS ${i + 1}/3`,
+        followUpName: "每日咸王挑战",
         execute: async () => {
-          if (
-            !(await prepareCombatGroup(
-              "dailyBoss",
-              settings.bossFormation,
-              "BOSS阵容",
-            ))
-          )
-            return false;
+          const detail = await prepareCombatGroup(
+            "dailyBoss",
+            settings.bossFormation,
+            "BOSS阵容",
+          );
+          if (detail) return defer(detail);
           return this.executeGameCommand(
             tokenId,
             "fight_startboss",
@@ -852,7 +893,7 @@ export class DailyTaskRunner {
         ? []
         : [{ name: "福利签到", cmd: "system_signinreward" }]),
       ...(isTodayAvailable(statisticsTime["legion:sign:in"])
-        ? [{ name: "俱乐部", cmd: "legion_signin" }]
+        ? [{ name: "俱乐部签到", cmd: "legion_signin" }]
         : []),
       { name: "领取每日礼包", cmd: "discount_claimreward" },
       ...(isTodayAvailable(roleData.cardTime?.[1]?.lastClaimTime)
@@ -898,6 +939,7 @@ export class DailyTaskRunner {
 
     taskList.push({
       name: "开始领取珍宝阁礼包",
+      followUpName: "领取珍宝阁免费礼包",
       execute: () =>
         this.executeGameCommand(
           tokenId,
@@ -938,6 +980,7 @@ export class DailyTaskRunner {
       for (let i = 0; i < 3; i++) {
         taskList.push({
           name: `免费钓鱼 ${i + 1}/3`,
+          followUpName: "免费钓鱼",
           execute: () =>
             this.executeGameCommand(
               tokenId,
@@ -973,6 +1016,7 @@ export class DailyTaskRunner {
     for (let i = claimedSweepTickets; i < 3; i++) {
       taskList.push({
         name: `领取免费扫荡卷 ${i + 1}/3`,
+        followUpName: "领取免费扫荡券",
         execute: () =>
           this.executeGameCommand(
             tokenId,
@@ -1005,6 +1049,7 @@ export class DailyTaskRunner {
         tokenId,
         weekday: gameWeekday,
         execute: (...args) => this.executeGameCommand(tokenId, ...args),
+        defer,
         purchase:
           settings.dreamShopPurchase && this.runDreamShopPurchases
             ? (options) =>
@@ -1046,8 +1091,11 @@ export class DailyTaskRunner {
 
     // Task IDs are mapped by the official config, not by completion-condition IDs.
     for (const definition of this.taskConfig.tasks) {
+      const label =
+        taskLabels[definition.completeCondition] || `任务${definition.id}`;
       taskList.push({
         name: `领取任务积分${definition.id}`,
+        followUpName: `领取${label}积分`,
         claimCondition: definition.completeCondition,
         execute: () =>
           this.executeGameCommand(
@@ -1060,33 +1108,27 @@ export class DailyTaskRunner {
       });
     }
 
-    let pointRewardsStarted = false;
+    const pointRewards = [];
     for (const weekly of [false, true]) {
-      taskList.push({
-        name: weekly ? "领取周常任务奖励" : "领取日常任务奖励",
-        execute: async () => {
-          if (!pointRewardsStarted && this.roleStateDirty)
-            await this.refreshServerRole(tokenId);
-          pointRewardsStarted = true;
-          const definitions = weekly
-            ? this.taskConfig.weeklyRewards
-            : this.taskConfig.dailyRewards;
-          const ids = getClaimablePointRewards(
-            this.roleData.dailyTask,
-            definitions,
-            weekly,
-          );
-          for (const rewardId of ids) {
-            this.throwIfInterrupted();
-            await this.executeGameCommand(
+      const kind = weekly ? "周常" : "日常";
+      const definitions = weekly
+        ? this.taskConfig.weeklyRewards
+        : this.taskConfig.dailyRewards;
+      for (const { id, limit } of definitions) {
+        const reward = {
+          name: `领取${kind} ${limit} 分奖励`,
+          pointReward: { id, weekly },
+          execute: () =>
+            this.executeGameCommand(
               tokenId,
               weekly ? "task_claimweekreward" : "task_claimdailyreward",
-              { rewardId },
-              `领取${weekly ? "周常" : "日常"}积分奖励${rewardId}`,
-            );
-          }
-        },
-      });
+              { rewardId: id },
+              `领取${kind}积分奖励${id}`,
+            ),
+        };
+        pointRewards.push(reward);
+        taskList.push(reward);
+      }
     }
     taskList.push({
       name: "领取通行证奖励",
@@ -1116,7 +1158,7 @@ export class DailyTaskRunner {
             quiz.message,
             quiz.status === "pending" ? "warning" : "info",
           );
-          return quiz.status !== "pending";
+          if (quiz.status === "pending") return defer(quiz.message);
         },
       });
     }
@@ -1140,100 +1182,210 @@ export class DailyTaskRunner {
             checkInterrupted: () => this.throwIfInterrupted(),
             log: (msg, type = "info") => this.log(msg, type),
           });
-          if (outcome?.reminder) {
+          if (outcome?.reminder && outcome.ok !== false) {
             summary.reminders.push(outcome.reminder);
           }
-          return outcome?.ok !== false;
+          if (outcome?.ok === false) {
+            return defer(
+              outcome.reminder ||
+                "未能确认当前场次，或部分竞猜未完成，请前往逐鹿盐山卡片核对。",
+            );
+          }
         },
       });
     }
-    let supplementalIncomplete = 0;
-    let arenaSequenceIncomplete = false;
+    return this.executeTaskList({
+      tokenId,
+      settings,
+      taskList,
+      pointRewards,
+      summary,
+      followUps,
+    });
+  }
+
+  getEligiblePointRewards(pointRewards) {
+    const ids = [false, true].map((weekly) =>
+      getClaimablePointRewards(
+        this.roleData.dailyTask,
+        weekly ? this.taskConfig.weeklyRewards : this.taskConfig.dailyRewards,
+        weekly,
+      ),
+    );
+    return new Set(
+      pointRewards.filter(({ pointReward: { id, weekly } }) =>
+        ids[Number(weekly)].includes(id),
+      ),
+    );
+  }
+
+  async executeTaskList({
+    tokenId,
+    settings,
+    taskList,
+    pointRewards,
+    summary,
+    followUps,
+  }) {
+    const outcomes = new Map();
     const attemptedConditions = new Set();
     const attemptedClaims = new Set();
-    const totalTasks = taskList.length;
-    this.log(`共有 ${totalTasks} 个步骤；每日任务按本轮服务器详情补差`);
+    const nameOf = (task) =>
+      task.followUpName || taskLabels[task.condition] || task.name;
+    const total = taskList.length;
+    let nextStep = 0;
     let claimsStarted = false;
+    let eligibleRewards;
+    let restoreFailed = false;
+    this.log(`共有 ${total} 个步骤；每日任务按本轮服务器详情补差`);
+
+    const restoreFormation = async () => {
+      if (!this.formationChanged || this.originalFormation === undefined)
+        return;
+      this.restoringFormation = true;
+      try {
+        this.assertRunConnection();
+        await this.switchToFormationIfNeeded(
+          tokenId,
+          this.originalFormation,
+          "初始阵容",
+        );
+      } catch (error) {
+        restoreFailed = true;
+        addFollowUp(
+          followUps,
+          "恢复初始阵容",
+          `未能确认已还原到阵容 ${this.originalFormation}，请在游戏内检查。`,
+        );
+        this.log(`阵容还原失败: ${error.message}`, "warning");
+      } finally {
+        this.restoringFormation = false;
+      }
+    };
+
     try {
-      for (let i = 0; i < taskList.length; i++) {
-        this.throwIfInterrupted();
-        const task = taskList[i];
-        this.activeCondition = task.condition ?? task.claimCondition;
-        try {
-          if (task.claimCondition !== undefined && !claimsStarted) {
-            if (this.roleStateDirty) await this.refreshServerRole(tokenId);
-            claimsStarted = true;
-          }
-          if (this.activeCondition !== undefined) {
-            const previous = this.getTaskState(this.activeCondition);
-            if (
-              task.claimCondition !== undefined
-                ? previous.status !== "claimable"
-                : previous.status !== "pending"
-            ) {
-              this.log(`跳过 ${task.name}: 服务器任务列表确认无需执行`);
+      try {
+        for (const [i, task] of taskList.entries()) {
+          this.throwIfInterrupted();
+          nextStep = i + 1;
+          this.activeCondition = task.condition ?? task.claimCondition;
+          let started = false;
+          try {
+            if (task.claimCondition !== undefined && !claimsStarted) {
+              if (this.roleStateDirty) await this.refreshServerRole(tokenId);
+              claimsStarted = true;
+            }
+            if (task.pointReward) {
+              if (!eligibleRewards) {
+                if (this.roleStateDirty) await this.refreshServerRole(tokenId);
+                eligibleRewards = this.getEligiblePointRewards(pointRewards);
+              }
+              if (!eligibleRewards.has(task)) {
+                summary.skipped++;
+                continue;
+              }
+            }
+            if (this.activeCondition !== undefined) {
+              const previous = this.getTaskState(this.activeCondition);
+              if (
+                task.claimCondition !== undefined
+                  ? previous.status !== "claimable"
+                  : previous.status !== "pending"
+              ) {
+                this.log(`跳过 ${task.name}: 服务器任务列表确认无需执行`);
+                summary.skipped++;
+                continue;
+              }
+            }
+            if (task.condition !== undefined)
+              attemptedConditions.add(task.condition);
+            if (task.claimCondition !== undefined)
+              attemptedClaims.add(task.claimCondition);
+            this.log(`执行中: ${task.name}`);
+            started = true;
+            const result = await task.execute();
+            const detail = result?.[deferredDetail];
+            let status = "已处理";
+            if (detail) {
+              summary.deferred++;
+              outcomes.set(task, { detail });
+              status = "待继续";
+            } else if (result === skippedStep) {
               summary.skipped++;
+              status = "跳过";
+            } else {
+              summary.completed++;
+              if (this.activeCondition !== undefined || task.pointReward)
+                status = "已执行，等待集中核对服务器状态";
+            }
+            this.log(`${task.name}: ${status}`);
+            await this.sleep(this.delaySettings.taskDelay);
+          } catch (error) {
+            const code = serverErrorCode(error);
+            let detail = "操作结果未确认，请在游戏内核对。";
+            if (!started) detail = "本步未执行，请在连接恢复后核对。";
+            else if (error.notSent)
+              detail = "最后一条请求未发出，请核对本项进度。";
+            else if (Number.isFinite(code))
+              detail = `服务器拒绝这一步（错误码 ${code}），请核对。`;
+            outcomes.set(task, { detail, failed: true });
+            this.log(`任务执行失败: ${task.name} - ${error.message}`, "error");
+            if (
+              !error.interrupted &&
+              !error.serverStateUnavailable &&
+              Number.isFinite(code) &&
+              ![200400, 12400000].includes(code)
+            ) {
               continue;
             }
+            throw error;
+          } finally {
+            this.activeCondition = undefined;
+            this.log(
+              `本轮步骤处理进度: ${i + 1}/${total}（${Math.floor(((i + 1) / total) * 100)}%），跳过 ${summary.skipped} 项`,
+            );
           }
-          if (task.condition !== undefined)
-            attemptedConditions.add(task.condition);
-          if (task.claimCondition !== undefined)
-            attemptedClaims.add(task.claimCondition);
-          this.log(`执行中: ${task.name}`);
-          const result = await task.execute();
-          if (result === false && !task.checkOnly) {
-            summary.deferred++;
-            if (this.activeCondition === undefined) supplementalIncomplete++;
-            if (task.condition === 13) arenaSequenceIncomplete = true;
-          } else summary.completed++;
-          this.log(
-            `${task.name}: ${result === false && !task.checkOnly ? "待继续" : task.condition !== undefined || task.claimCondition !== undefined ? "已执行，等待集中核对服务器状态" : "已处理"}`,
-            "info",
-          );
-          await this.sleep(this.delaySettings.taskDelay);
-        } catch (error) {
-          if (error.interrupted) throw error;
-          summary.failed++;
-          if (this.activeCondition === undefined) supplementalIncomplete++;
-          if (task.condition === 13) arenaSequenceIncomplete = true;
-          this.log(`任务执行失败: ${task.name} - ${error.message}`, "error");
-          // Match the original runner: a business rejection fails this step only.
-          if (
-            !error.serverStateUnavailable &&
-            /服务器错误:\s*\d+/.test(error.message || "") &&
-            !/\b(?:200400|12400000)\b/.test(error.message || "")
-          ) {
-            this.throwIfInterrupted();
-            continue;
-          }
-          throw error;
-        } finally {
-          this.activeCondition = undefined;
-          this.log(
-            `本轮步骤处理进度: ${i + 1}/${totalTasks}（${Math.floor(((i + 1) / totalTasks) * 100)}%），跳过 ${summary.skipped} 项，失败 ${summary.failed} 项`,
-          );
         }
+      } finally {
+        await restoreFormation();
       }
-    } finally {
-      if (this.formationChanged && this.originalFormation !== undefined) {
-        this.restoringFormation = true;
-        try {
-          this.assertRunConnection();
-          await this.switchToFormationIfNeeded(
-            tokenId,
-            this.originalFormation,
-            "初始阵容",
-          );
-        } catch (error) {
-          this.log(`阵容还原失败: ${error.message}`, "warning");
-        } finally {
-          this.restoringFormation = false;
-        }
+      await this.refreshServerRole(tokenId);
+      eligibleRewards = this.getEligiblePointRewards(pointRewards);
+    } catch (error) {
+      for (const [task, { detail }] of outcomes) {
+        addFollowUp(followUps, nameOf(task), detail);
       }
+      const notStarted = taskList.slice(nextStep);
+      const pendingNames = new Set(
+        notStarted
+          .filter(
+            (task) => task.claimCondition === undefined && !task.pointReward,
+          )
+          .map(nameOf),
+      );
+      if (pendingNames.size) {
+        addFollowUp(
+          followUps,
+          "本轮未执行的后续动作",
+          Array.from(pendingNames).join("、"),
+        );
+      }
+      addFollowUp(
+        followUps,
+        "核对任务进度和领奖",
+        "本轮未取得最终服务器状态。请在连接恢复后重新核对。",
+      );
+      error.dailyFollowUps = listFollowUps(followUps);
+      throw error;
     }
-    await this.refreshServerRole(tokenId);
+
     const serverTasks = getDailyTaskStates(this.roleData, this.taskConfig);
+    const statuses = new Map(
+      serverTasks.map((task) => [task.condition, task.status]),
+    );
+    let supplementalIncomplete = followUps.size;
+    summary.remainingTasks = 0;
+    summary.unclaimedTasks = 0;
     for (const state of serverTasks) {
       if (
         (attemptedConditions.has(state.condition) &&
@@ -1241,42 +1393,65 @@ export class DailyTaskRunner {
         (attemptedClaims.has(state.condition) && state.status !== "claimed")
       )
         summary.deferred++;
+      const label = taskLabels[state.condition] || `任务${state.id}`;
+      if (state.status === "pending") {
+        summary.remainingTasks++;
+        const disabled = settings[goalSettings[state.condition]] === false;
+        const note = disabled
+          ? state.condition === 4
+            ? " 付费招募已关闭。"
+            : " 该项自动执行已关闭。"
+          : "";
+        addFollowUp(
+          followUps,
+          label,
+          `游戏进度 ${state.progress}/${state.required}。${note}`,
+        );
+      } else if (state.status === "claimable") {
+        summary.unclaimedTasks++;
+        addFollowUp(
+          followUps,
+          `领取${label}积分`,
+          "游戏确认任务已达成，积分仍可领取。",
+        );
+      }
     }
-    summary.remainingTasks = serverTasks.filter(
-      (task) => task.status === "pending",
-    ).length;
-    summary.unclaimedTasks = serverTasks.filter(
-      (task) => task.status === "claimable",
-    ).length;
-    summary.remainingRewards = [false, true].reduce(
-      (count, weekly) =>
-        count +
-        getClaimablePointRewards(
-          this.roleData.dailyTask,
-          weekly ? this.taskConfig.weeklyRewards : this.taskConfig.dailyRewards,
-          weekly,
-        ).length,
-      0,
-    );
-    // The server's daily goal requires only one arena fight, so it cannot
-    // confirm that our three-fight sequence finished after a partial failure.
-    if (
-      arenaSequenceIncomplete &&
-      serverTasks.some(
-        (task) => task.condition === 13 && task.status !== "pending",
-      )
-    ) {
-      supplementalIncomplete++;
-      this.log(
-        "本轮未确认完成三场竞技场；每日任务已完成，请在游戏内核对剩余免费次数",
-        "warning",
-      );
+
+    summary.remainingRewards = eligibleRewards.size;
+    for (const task of eligibleRewards)
+      addFollowUp(followUps, task.name, "积分已达标，奖励仍可领取。");
+
+    summary.failed = Number(restoreFailed);
+    for (const [task, { detail, failed }] of outcomes) {
+      const status = statuses.get(task.condition ?? task.claimCondition);
+      let name = nameOf(task);
+      if (task.hasAttemptedFight?.() && status !== "pending") {
+        // The one-fight daily goal cannot confirm the three-fight sequence.
+        const warning = "本轮未确认完成三场竞技场，请在游戏内核对剩余次数。";
+        name = "核对竞技场剩余次数";
+        addFollowUp(followUps, name, warning);
+        this.log(warning, "warning");
+        supplementalIncomplete++;
+      } else if (
+        task.condition !== undefined
+          ? status !== "pending"
+          : task.claimCondition !== undefined
+            ? status !== "claimable"
+            : task.pointReward && !eligibleRewards.has(task)
+      ) {
+        continue;
+      } else if (!status && !task.pointReward) {
+        supplementalIncomplete++;
+      }
+      if (failed) summary.failed++;
+      addFollowUp(followUps, name, detail);
     }
     summary.incomplete =
       summary.remainingTasks +
       summary.unclaimedTasks +
       summary.remainingRewards +
       supplementalIncomplete;
+    summary.followUps = listFollowUps(followUps);
     this.log(
       summary.incomplete
         ? `本轮结束，${summary.incomplete} 个步骤未确认完成；下次重新读取服务器任务列表`

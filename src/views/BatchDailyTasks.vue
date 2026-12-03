@@ -100,6 +100,20 @@
           </details>
         </div>
 
+        <n-card
+          v-if="batchDailyFollowUps.length"
+          title="本轮待处理"
+          class="batch-daily-follow-ups"
+          aria-live="polite"
+        >
+          <DailyTaskFollowUps
+            v-for="{ tokenId, name, items } in batchDailyFollowUps"
+            :key="tokenId"
+            :heading="name"
+            :items="items"
+          />
+        </n-card>
+
         <!-- Token Selection -->
         <n-card title="账号列表" class="token-list-card">
           <div style="margin-bottom: 16px">
@@ -999,6 +1013,7 @@ import BatchLogPanel from "@/components/BatchDaily/BatchLogPanel.vue";
 import BatchScheduleModals from "@/components/BatchDaily/BatchScheduleModals.vue";
 import BatchTemplateModals from "@/components/BatchDaily/BatchTemplateModals.vue";
 import BatchWarGuessModal from "@/components/BatchDaily/BatchWarGuessModal.vue";
+import DailyTaskFollowUps from "@/components/Daily/DailyTaskFollowUps.vue";
 import { useBatchLegionModals } from "@/composables/batch/useBatchLegionModals";
 import { useBatchTokenGroups } from "@/composables/batch/useBatchTokenGroups";
 import { useShanghaiClock } from "@/hooks/useShanghaiClock";
@@ -3581,6 +3596,7 @@ const saveTaskTemplateFromModal = ({ name, settings }) => {
 
 const currentRunningTokenId = ref(null);
 const currentProgress = ref(0);
+const batchDailyFollowUps = ref([]);
 const logs = ref([]);
 const logContainer = ref(null);
 const autoScrollLog = ref(true);
@@ -3939,6 +3955,12 @@ const startBatch = async () => {
 
   isRunning.value = true;
   shouldStop.value = false;
+  batchDailyFollowUps.value = [];
+  const followUpsByAccount = new Map();
+  const recordFollowUps = (tokenId, name, items) => {
+    if (items?.length)
+      followUpsByAccount.set(tokenId, { tokenId, name, items });
+  };
 
   // Reset status
   tokenIds.forEach((id) => {
@@ -3954,6 +3976,9 @@ const startBatch = async () => {
     const token = tokens.value.find((t) => t.id === tokenId);
     if (!token) {
       tokenStatus.value[tokenId] = "failed";
+      recordFollowUps(tokenId, "已移除的账号", [
+        { name: "执行每日任务", detail: "账号已移除，本轮未执行。" },
+      ]);
       addLog({
         time: new Date().toLocaleTimeString(),
         message: "账号已移除，跳过执行",
@@ -4002,6 +4027,7 @@ const startBatch = async () => {
                 }),
             },
           });
+          recordFollowUps(tokenId, token.name, result.followUps);
           check();
           return result;
         },
@@ -4017,6 +4043,18 @@ const startBatch = async () => {
       });
     } catch (error) {
       tokenStatus.value[tokenId] = error.interrupted ? "stopped" : "failed";
+      if (!followUpsByAccount.has(tokenId)) {
+        recordFollowUps(
+          tokenId,
+          token.name,
+          error.dailyFollowUps ?? [
+            {
+              name: "执行每日任务",
+              detail: "本轮未完成，请核对账号和连接状态。",
+            },
+          ],
+        );
+      }
       addLog({
         time: new Date().toLocaleTimeString(),
         message: `${token.name}: ${error.message}`,
@@ -4028,6 +4066,9 @@ const startBatch = async () => {
   try {
     await Promise.all(taskPromises);
   } finally {
+    batchDailyFollowUps.value = tokenIds
+      .map((id) => followUpsByAccount.get(id))
+      .filter(Boolean);
     isRunning.value = false;
     currentRunningTokenId.value = null;
   }
@@ -4105,6 +4146,15 @@ const stopBatch = () => {
   gap: 8px;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.batch-daily-follow-ups {
+  margin-bottom: 16px;
+}
+
+.batch-daily-follow-ups :deep(.n-card__content) {
+  max-height: 45vh;
+  overflow: auto;
 }
 
 .schedule-summary {

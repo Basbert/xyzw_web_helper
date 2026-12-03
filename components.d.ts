@@ -37,6 +37,7 @@ declare module 'vue' {
     CompassCard: typeof import('./src/components/cards/CompassCard.vue')['default']
     ConsumptionProgressCard: typeof import('./src/components/cards/ConsumptionProgressCard.vue')['default']
     DailyActivityReminders: typeof import('./src/components/DailyActivityReminders.vue')['default']
+    DailyTaskFollowUps: typeof import('./src/components/Daily/DailyTaskFollowUps.vue')['default']
     DailyTaskStatus: typeof import('./src/components/Daily/DailyTaskStatus.vue')['default']
     DreamHelperCard: typeof import('./src/components/cards/DreamHelperCard.vue')['default']
     FightHelperCard: typeof import('./src/components/cards/FightHelperCard.vue')['default']

@@ -192,6 +192,10 @@
           >
             {{ dashboardDailyResult.text }}
           </p>
+          <DailyTaskFollowUps
+            v-if="!dailyActions.state.running && dashboardDailyResult"
+            :items="dashboardDailyResult.followUps"
+          />
           <details v-if="dashboardDailyLogs.length" class="quick-logs">
             <summary>
               查看本次执行日志（{{ dashboardDailyLogs.length }} 条）
@@ -243,6 +247,7 @@
 import { useMessage } from "naive-ui";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import DailyTaskFollowUps from "@/components/Daily/DailyTaskFollowUps.vue";
 import DailyActivityReminders from "@/components/DailyActivityReminders.vue";
 import { useDashboardDailyActions } from "@/composables/useDashboardDailyActions";
 import { useApexGuessStatus } from "@/hooks/useApexGuessStatus";

@@ -7,6 +7,7 @@ export function dailyDreamTasks({
   tokenId,
   weekday,
   execute,
+  defer,
   purchase,
   readRole,
   onChecked,
@@ -52,12 +53,13 @@ export function dailyDreamTasks({
       execute: async () => {
         if (!finished) {
           log("梦境步骤未成功，跳过梦境商店购买", "warning");
-          return false;
+          return defer("梦境未完成，商店购买未开始。");
         }
         checkActive();
         const result = await purchase({ checkActive, sleep, log });
         if (result?.message) log(result.message);
-        if (result?.status !== "completed") return false;
+        if (result?.status !== "completed")
+          return defer(result?.message || "未能确认商店购买结果，请核对商品。");
         if (
           onChecked &&
           roleId &&

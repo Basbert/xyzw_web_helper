@@ -89,6 +89,7 @@ function fixture({
       value: [{ id: "account-a", name: "Test account", token: "fixture" }],
     },
     tokenStatus: { value: {} },
+    batchDailyFollowUps: { value: [] },
     isRunning: { value: false },
     shouldStop: { value: false },
     currentRunningTokenId: { value: null },
@@ -185,12 +186,19 @@ test("failed connection releases its slot once without releasing another account
 });
 
 test("batch releases the new connection it owns and respects the runner's pending result", async () => {
-  const f = fixture({ connected: false, incomplete: 2 });
+  const items = [{ name: "竞技场战斗", detail: "未取得战斗版本号。" }];
+  const f = fixture({
+    connected: false,
+    runImpl: async () => ({ incomplete: 2, failed: 0, followUps: items }),
+  });
   await f.startBatch();
   assert.equal(f.state.runs, 1);
   assert.equal(f.state.closed, 1);
   assert.equal(f.context.connectionQueue.active, 1);
   assert.equal(f.context.tokenStatus.value["account-a"], "pending");
+  const [pending] = f.context.batchDailyFollowUps.value;
+  assert.equal(pending.tokenId, "account-a");
+  assert.equal(pending.items, items);
 });
 
 test("stop while waiting for a connection slot does not acquire a slot", async () => {

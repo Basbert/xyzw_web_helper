@@ -360,6 +360,7 @@
         <strong>{{ runSummary.title }}</strong>
         <p>{{ runSummary.account }}</p>
         <p v-if="runSummary.detail">{{ runSummary.detail }}</p>
+        <DailyTaskFollowUps :items="runSummary.followUps" />
       </div>
       <details class="run-log-details" :open="busy">
         <summary>查看执行日志</summary>
@@ -418,6 +419,7 @@ import {
   loadDailyTaskConfig,
 } from "@/utils/dailyTaskState";
 import { isDungeonOpen } from "@/utils/dreamConstants";
+import DailyTaskFollowUps from "./DailyTaskFollowUps.vue";
 
 const tokenStore = useTokenStore();
 const message = useMessage();
@@ -698,7 +700,7 @@ const runDailyFix = async () => {
       },
     });
 
-    const incomplete = result.incomplete;
+    const incomplete = result.followUps?.length ?? result.incomplete;
     const reminders = Array.isArray(result.reminders)
       ? result.reminders.filter(Boolean)
       : [];
@@ -713,10 +715,11 @@ const runDailyFix = async () => {
       account,
       tokenId: runToken.id,
       detail: details.join(" · ") || "服务器任务状态已核对",
+      followUps: result.followUps,
     };
     if (incomplete || result.failed) {
-      log("=== 本轮结束，请查看日志并核对结果 ===", "warning");
-      message.warning(`${accountName}有项目需要核对，请查看执行结果和日志`);
+      log("=== 本轮结束，请查看待处理清单 ===", "warning");
+      message.warning(`${accountName}有项目需要核对，请查看执行结果`);
     } else {
       log("=== 任务执行完成 ===", "success");
       message.success(`${accountName}的每日任务执行完成`);
@@ -729,7 +732,10 @@ const runDailyFix = async () => {
       title: "本轮执行中断",
       account,
       tokenId: runToken.id,
-      detail: "请查看日志，并核对尚未确认的操作",
+      detail: error.dailyFollowUps?.length
+        ? "本轮提前结束，请核对待处理清单。"
+        : error.message || "请检查连接和每日任务设置。",
+      followUps: error.dailyFollowUps,
     };
     log(`任务执行失败: ${error.message}`, "error");
     console.error("详细错误信息:", error);

@@ -74,10 +74,12 @@ test("切换账号后旧账号结果不会显示给新账号", async () => {
   const f = fixture();
   const pending = f.api.run("daily");
   f.store.selectedToken = { id: "b", name: "角色 B" };
-  f.finish({ incomplete: 0, failed: 0, skipped: 0 });
+  const followUps = [{ name: "点金", detail: "游戏进度 2/3。" }];
+  f.finish({ incomplete: 1, failed: 0, skipped: 0, followUps });
   await pending;
   assert.equal(f.api.results.b, undefined);
   assert.equal(f.api.results.a.type, "warning");
+  assert.deepEqual(f.api.results.a.followUps, followUps);
   f.scope.stop();
 });
 

@@ -104,6 +104,7 @@ export function useDashboardDailyActions(tokenStore, dependencies) {
           type: "warning",
           text,
           logs: [...runLogs],
+          followUps: result?.followUps,
         };
       } else if (kind === "daily") {
         if (
@@ -111,7 +112,7 @@ export function useDashboardDailyActions(tokenStore, dependencies) {
           !Number.isFinite(result?.failed)
         )
           throw new Error("服务器执行结果不完整，请在日常页核对");
-        const incomplete = Number(result?.incomplete) || 0;
+        const incomplete = result.followUps?.length ?? result.incomplete;
         const failed = Number(result?.failed) || 0;
         const skippedText =
           Number.isSafeInteger(result?.skipped) && result.skipped >= 0
@@ -132,6 +133,7 @@ export function useDashboardDailyActions(tokenStore, dependencies) {
           type: incomplete || failed ? "warning" : "success",
           text,
           logs: [...runLogs],
+          followUps: result.followUps,
         };
       } else {
         if (!Number.isFinite(result?.remaining) || !result?.legacy?.status)
@@ -160,6 +162,7 @@ export function useDashboardDailyActions(tokenStore, dependencies) {
           type: shouldStop() ? "warning" : "error",
           text,
           logs: [...runLogs],
+          followUps: error?.dailyFollowUps,
         };
       }
     } finally {

@@ -289,6 +289,11 @@ test("a missing battle version defers combat with one request per run and can be
   );
   assert.equal(versionRequests, 1);
   assert.ok(result.incomplete > 0);
+  for (const name of ["竞技场战斗", "每日咸王挑战", "军团BOSS"]) {
+    const matching = result.followUps.filter((item) => item.name === name);
+    assert.equal(matching.length, 1);
+    assert.match(matching[0].detail, /未取得战斗版本号/);
+  }
   assert.equal(
     logs.filter((message) => message.includes("未能从服务器确认战斗版本号"))
       .length,
@@ -368,6 +373,12 @@ test("a partially completed arena sequence is reported as incomplete", async () 
   assert.equal(f.role.dailyTask.complete[13], -1);
   assert.ok(result.incomplete > 0);
   assert.ok(logs.some((message) => message.includes("未确认完成三场竞技场")));
+  assert.ok(
+    result.followUps.some(
+      ({ name, detail }) =>
+        name === "核对竞技场剩余次数" && detail.includes("1/3"),
+    ),
+  );
 });
 
 test("an arena server error after the first fight is reported as incomplete", async () => {
@@ -569,10 +580,18 @@ test("lost acknowledgement after server execution is resolved by a fresh list on
     }
     return result;
   };
-  await assert.rejects(
-    f.runner().run("account-a", {}, settings),
-    /Acknowledgement lost/,
-  );
+  await assert.rejects(f.runner().run("account-a", {}, settings), (error) => {
+    assert.match(error.message, /Acknowledgement lost/);
+    assert.ok(
+      error.dailyFollowUps.some(
+        ({ name, detail }) => name === "点金" && detail.includes("结果未确认"),
+      ),
+    );
+    assert.ok(
+      error.dailyFollowUps.some(({ name }) => name === "核对任务进度和领奖"),
+    );
+    return true;
+  });
   await f.runner().run("account-a", {}, settings);
   assert.equal(f.calls.filter((c) => c.cmd === "system_buygold").length, 1);
 });
@@ -642,6 +661,9 @@ test("disabled actions remain visibly unfinished according to the server", async
   const result = await f.runner().run("account-a", {}, settings);
   assert.equal(result.remainingTasks, 1);
   assert.equal(result.unclaimedTasks, 0);
+  const [pending] = result.followUps;
+  assert.equal(pending.name, "领取挂机奖励");
+  assert.match(pending.detail, /2\/5.*自动执行已关闭/);
   assert.equal(
     f.calls.filter((call) => call.cmd === "system_claimhangupreward").length,
     0,
@@ -927,16 +949,20 @@ test("free and paid recruitment together never exceed the initial server deficit
   );
 });
 
-test("an explicit unavailable-card response does not interrupt remaining daily tasks", async () => {
+test("optional rewards already handled by the server stay off the follow-up list", async () => {
   const f = fixture({ 6: 2 });
   const send = f.store.sendMessageWithPromise;
   f.store.sendMessageWithPromise = async (...args) => {
     if (args[1] === "card_claimreward")
       throw new Error("服务器错误: 1400010 - 没有购买月卡");
+    if (args[1] === "discount_claimreward")
+      throw new Error("服务器错误: 1000020 - 今天已经领取过奖励了");
     return send(...args);
   };
-  await f.runner().run("account-a", {}, settings);
+  const result = await f.runner().run("account-a", {}, settings);
   assert.equal(f.role.dailyTask.complete[6], -1);
+  assert.equal(result.failed, 0);
+  assert.equal(result.followUps.length, 0);
 });
 
 test("box business error 400122 fails only that task and leaves it pending on the server", async () => {
@@ -1021,6 +1047,54 @@ test("a reward acknowledgement without a server claim remains pending in the fin
   const result = await f.runner().run("account-a", {}, settings);
   assert.equal(result.remainingRewards, 3);
   assert.equal(result.incomplete, 3);
+  assert.deepEqual(
+    Array.from(result.followUps, ({ name }) => name),
+    ["领取日常 20 分奖励", "领取日常 40 分奖励", "领取周常 100 分奖励"],
+  );
+});
+
+test("a rejected point reward leaves only that tier pending and lets the later tiers claim", async () => {
+  const f = fixture();
+  f.role.dailyTask.dailyPoint = 40;
+  f.role.dailyTask.weekPoint = 100;
+  const send = f.store.sendMessageWithPromise;
+  const attempted = [];
+  f.store.sendMessageWithPromise = async (...args) => {
+    const [, cmd, params] = args;
+    if (cmd === "task_claimdailyreward" || cmd === "task_claimweekreward") {
+      attempted.push([cmd, params.rewardId]);
+      if (cmd === "task_claimdailyreward" && params.rewardId === 1)
+        throw new Error("服务器错误: 700010 - 任务未达成完成条件");
+    }
+    return send(...args);
+  };
+  const result = await f.runner().run("account-a", {}, settings);
+  assert.deepEqual(attempted, [
+    ["task_claimdailyreward", 1],
+    ["task_claimdailyreward", 2],
+    ["task_claimweekreward", 1],
+  ]);
+  assert.equal(result.remainingRewards, 1);
+  assert.equal(result.incomplete, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.followUps.length, 1);
+  assert.equal(result.followUps[0].name, "领取日常 20 分奖励");
+  assert.match(result.followUps[0].detail, /700010/);
+});
+
+test("a confirmed claim removes an earlier rejection from the follow-up list", async () => {
+  const f = fixture({ 6: 3 });
+  const send = f.store.sendMessageWithPromise;
+  f.store.sendMessageWithPromise = async (...args) => {
+    const response = await send(...args);
+    if (args[1] === "task_claimdailypoint")
+      throw new Error("服务器错误: 700020 - 已经领取过这个任务");
+    return response;
+  };
+  const result = await f.runner().run("account-a", {}, settings);
+  assert.equal(result.failed, 0);
+  assert.equal(result.incomplete, 0);
+  assert.equal(result.followUps.length, 0);
 });
 
 test("pending counts include distinct supplemental failures without counting a failed daily goal twice", async () => {
@@ -1030,13 +1104,46 @@ test("pending counts include distinct supplemental failures without counting a f
     if (args[1] === "system_buygold")
       throw new Error("服务器错误: 400010 - 物品不足");
     if (args[1] === "discount_claimreward")
-      throw new Error("服务器错误: 1000020 - 今天已经领取过奖励了");
+      throw new Error("服务器错误: 400010 - 物品不足");
     return send(...args);
   };
   const result = await f.runner().run("account-a", {}, settings);
   assert.equal(result.failed, 2);
   assert.equal(result.remainingTasks, 1);
   assert.equal(result.incomplete, 2);
+  assert.deepEqual(
+    Array.from(result.followUps, ({ name }) => name),
+    ["点金", "领取每日礼包"],
+  );
+});
+
+test("an unconfirmed restoration remains visible after otherwise completed tasks", async () => {
+  const f = fixture();
+  const send = f.store.sendMessageWithPromise;
+  let formation = 1;
+  f.store.sendMessageWithPromise = async (...args) => {
+    const [, cmd, params] = args;
+    if (cmd === "presetteam_getinfo")
+      return { presetTeamInfo: { useTeamId: formation } };
+    if (cmd === "presetteam_saveteam") {
+      if (params.teamId === 1) throw new Error("Network timeout");
+      formation = params.teamId;
+      return {};
+    }
+    return send(...args);
+  };
+  const result = await f.runner().run(
+    "account-a",
+    {},
+    {
+      ...settings,
+      bossFormation: 2,
+    },
+  );
+  assert.equal(result.incomplete, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.followUps[0].name, "恢复初始阵容");
+  assert.match(result.followUps[0].detail, /阵容 1/);
 });
 
 test("a running account keeps its initial options when the settings form changes", async () => {

@@ -57,7 +57,7 @@ function fixture(result, options = {}) {
       context.callbacks = callbacks;
       calls.push(tokenId);
       await gate;
-      if (options.error) throw new Error("连接已断开");
+      if (options.error) throw options.error;
       return result;
     },
   };
@@ -70,7 +70,8 @@ function fixture(result, options = {}) {
 }
 
 test("a result remains attached to its starting account after switching roles", async () => {
-  const f = fixture({ incomplete: 2, failed: 1, skipped: 3 });
+  const followUps = [{ name: "竞技场战斗", detail: "未取得战斗版本号。" }];
+  const f = fixture({ incomplete: 2, failed: 1, skipped: 3, followUps });
   const run = f.run();
   assert.equal(f.context.runSummary.value.title, "正在执行");
   f.context.tokenStore.selectedToken = { id: "B", name: "角色 B" };
@@ -79,9 +80,10 @@ test("a result remains attached to its starting account after switching roles", 
   assert.equal(f.calls[1], "A");
   assert.equal(f.context.runSummary.value.tokenId, "A");
   assert.equal(f.context.runSummary.value.account, "执行账号：角色 A");
-  assert.match(f.context.runSummary.value.detail, /2 项待处理或核对/);
+  assert.match(f.context.runSummary.value.detail, /1 项待处理或核对/);
   assert.match(f.context.runSummary.value.detail, /1 个步骤执行失败/);
   assert.equal(f.context.runSummary.value.title, "本轮结束，请核对结果");
+  assert.equal(f.context.runSummary.value.followUps, followUps);
   assert.ok(
     f.messages.some(
       ([type, text]) => type === "warning" && text.includes("角色 A"),
@@ -100,12 +102,17 @@ test("a failed step is never displayed as a fully successful run", async () => {
 });
 
 test("an interrupted run is shown as interrupted and keeps its account", async () => {
-  const f = fixture(null, { error: true });
+  const followUps = [{ name: "点金", detail: "操作结果未确认。" }];
+  const error = Object.assign(new Error("连接已断开"), {
+    dailyFollowUps: followUps,
+  });
+  const f = fixture(null, { error });
   const run = f.run();
   f.release();
   await run;
   assert.equal(f.context.runSummary.value.title, "本轮执行中断");
   assert.equal(f.context.runSummary.value.tokenId, "A");
+  assert.equal(f.context.runSummary.value.followUps, followUps);
   assert.equal(f.context.busy.value, false);
 });
 
