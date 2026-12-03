@@ -235,6 +235,83 @@ test("an untouched arena daily task runs three fights once, not once per click",
   );
 });
 
+test("reconnected daily run obtains a missing battle version and shares it between arena and the daily boss", async () => {
+  const f = fixture({ 13: 0 });
+  const accountData = { value: { battleVersion: null } };
+  f.store.getAccountGameData = () => accountData;
+  f.store.ensureBattleVersion = async (id, options) => {
+    assert.equal(id, "account-a");
+    if (!options?.allowDuringRestored) return null;
+    f.calls.push({ cmd: "fight_startlevel" });
+    accountData.value.battleVersion = 42;
+    return 42;
+  };
+
+  await f.runner().run("account-a", {}, { ...settings, arenaEnable: true });
+
+  const combat = f.calls
+    .map(({ cmd }) => cmd)
+    .filter((cmd) =>
+      ["fight_startlevel", "fight_startareaarena", "fight_startboss"].includes(
+        cmd,
+      ),
+    );
+  assert.deepEqual(combat, [
+    "fight_startlevel",
+    "fight_startareaarena",
+    "fight_startareaarena",
+    "fight_startareaarena",
+    "fight_startboss",
+    "fight_startboss",
+    "fight_startboss",
+  ]);
+});
+
+test("a missing battle version defers combat with one request per run and can be retried on the next run", async () => {
+  const f = fixture({ 13: 0 });
+  const accountData = { value: { battleVersion: null } };
+  const logs = [];
+  let versionRequests = 0;
+  let availableVersion = null;
+  f.store.getAccountGameData = () => accountData;
+  f.store.ensureBattleVersion = async () => {
+    versionRequests++;
+    accountData.value.battleVersion = availableVersion;
+    return availableVersion;
+  };
+  const runner = f.runner();
+  const combatSettings = { ...settings, arenaEnable: true, bossTimes: 2 };
+
+  const result = await runner.run(
+    "account-a",
+    { onLog: ({ message }) => logs.push(message) },
+    combatSettings,
+  );
+  assert.equal(versionRequests, 1);
+  assert.ok(result.incomplete > 0);
+  assert.equal(
+    logs.filter((message) => message.includes("未能从服务器确认战斗版本号"))
+      .length,
+    1,
+  );
+  assert.equal(
+    f.calls.some(({ cmd }) => cmd.startsWith("fight_")),
+    false,
+  );
+
+  availableVersion = 42;
+  await runner.run("account-a", {}, combatSettings);
+  assert.equal(versionRequests, 2);
+  assert.equal(
+    f.calls.filter(({ cmd }) => cmd === "fight_startareaarena").length,
+    3,
+  );
+  assert.equal(
+    f.calls.filter(({ cmd }) => cmd === "fight_startboss").length,
+    3,
+  );
+});
+
 test("arena fights are not guessed when the daily goal is already complete", async () => {
   const f = fixture({ 13: 1 });
   const logs = [];

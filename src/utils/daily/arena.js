@@ -29,7 +29,7 @@ export function dailyArenaTask({
   log,
   refreshRole,
   goalReached,
-  switchFormation,
+  prepareBattle,
   execute,
   sleep,
 }) {
@@ -59,7 +59,7 @@ export function dailyArenaTask({
         return false;
       }
 
-      await switchFormation();
+      if (!(await prepareBattle())) return false;
       await execute("arena_startarea", {}, "开始竞技场");
 
       // The daily goal requires one fight; it is not the free-fight limit.

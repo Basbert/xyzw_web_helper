@@ -131,14 +131,21 @@ export class DailyTaskRunner {
     if (isValid(readVersion())) return true;
 
     if (typeof this.tokenStore.ensureBattleVersion === "function") {
-      const ensured = await this.tokenStore.ensureBattleVersion(tokenId);
+      // An active daily run can initialize combat after recovery. Passive page
+      // initialization still avoids fight_startlevel on the restored socket.
+      this.battleVersionRequest ??= this.sendRequest(() =>
+        this.tokenStore.ensureBattleVersion(tokenId, {
+          allowDuringRestored: true,
+        }),
+      );
+      const ensured = await this.battleVersionRequest;
       if (isValid(ensured) || isValid(readVersion())) return true;
     }
 
     if (!this.battleVersionWarningLogged) {
       this.battleVersionWarningLogged = true;
       this.log(
-        "战斗版本号未确认，跳过依赖版本号的战斗步骤并标记为待处理，请重新连接后再执行",
+        "未能从服务器确认战斗版本号，竞技场和 BOSS 挑战待处理，可稍后重新执行每日任务",
         "warning",
       );
     }
@@ -372,6 +379,7 @@ export class DailyTaskRunner {
     this.originalFormation = undefined;
     this.formationChanged = false;
     this.finishingCriticalStep = false;
+    this.battleVersionRequest = null;
     this.battleVersionWarningLogged = false;
     this.roleStateDirty = true;
     this.reportedProgress = undefined;
@@ -708,27 +716,26 @@ export class DailyTaskRunner {
       );
     }
     if (!isTaskCompleted(13) && settings.arenaEnable) {
-      const arenaTask = dailyArenaTask({
-        getCurrentHour: this.getCurrentHour,
-        log: (text, type) => this.log(text, type),
-        refreshRole: () => this.refreshServerRole(tokenId),
-        goalReached: () => isTaskCompleted(13),
-        switchFormation: () =>
-          this.switchToFormationIfNeeded(
-            tokenId,
-            settings.arenaFormation,
-            "竞技场阵容",
-          ),
-        execute: (...args) => this.executeGameCommand(tokenId, ...args),
-        sleep: this.sleep,
-      });
-      taskList.push({
-        ...arenaTask,
-        execute: async () => {
-          if (!(await this.ensureBattleVersionForCombat(tokenId))) return false;
-          return arenaTask.execute();
-        },
-      });
+      taskList.push(
+        dailyArenaTask({
+          getCurrentHour: this.getCurrentHour,
+          log: (text, type) => this.log(text, type),
+          refreshRole: () => this.refreshServerRole(tokenId),
+          goalReached: () => isTaskCompleted(13),
+          prepareBattle: async () => {
+            if (!(await this.ensureBattleVersionForCombat(tokenId)))
+              return false;
+            await this.switchToFormationIfNeeded(
+              tokenId,
+              settings.arenaFormation,
+              "竞技场阵容",
+            );
+            return true;
+          },
+          execute: (...args) => this.executeGameCommand(tokenId, ...args),
+          sleep: this.sleep,
+        }),
+      );
     }
 
     // 3. BOSS（版本确认与阵容确认作为整组战斗的共同前置条件）
