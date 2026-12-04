@@ -182,8 +182,16 @@
         </button>
       </div>
       <p class="climb-hint">爬塔结束后自动使用道具并合成</p>
+      <p v-if="visibleClimbProgress" class="climb-result" role="status">
+        <strong
+          >已确认 {{ visibleClimbProgress.count }}/{{
+            visibleClimbProgress.limit
+          }}
+          次</strong
+        >
+        <span>{{ visibleClimbProgress.detail }}</span>
+      </p>
 
-      <!-- 停止批量爬塔按钮，仅批量时显示 -->
       <button v-if="isClimbing" class="stop-button" @click="stopClimbing">
         停止爬塔
       </button>
@@ -227,22 +235,18 @@ import {
   createTowerPurchaseSession,
   purchaseTowerEnergy,
 } from "@/utils/towerEnergyPurchase";
+import { runWeirdTowerClimb } from "@/utils/weirdTowerClimb.js";
 
 let stopFlag = false;
-let stopReason = null;
 let stopItemFlag = false;
 let stopMergeFlag = false;
 
 const stopClimbing = () => {
   stopFlag = true;
-  stopReason = "manual";
   stopItemFlag = true;
   stopMergeFlag = true;
-  if (climbTimeout.value) {
-    clearTimeout(climbTimeout.value);
-    climbTimeout.value = null;
-  }
-  message.info("正在停止爬塔，随后继续处理道具和合成");
+  if (climbProgress.value)
+    climbProgress.value.detail = "正在停止，等待已发出的本场请求结束。";
 };
 
 const stopUsingItems = () => {
@@ -267,27 +271,34 @@ const showBuyEnergyDialog = ref(false); // 购买弹窗显示
 const buyDialogSession = ref(null); // 打开弹窗时的账号和连接
 const buyEnergyNum = ref(1); // 购买数量（1-100）
 const maxClimbInput = ref(DEFAULT_WEIRD_TOWER_MAX_CLIMB);
-const climbTimeout = ref(null); // 用于超时重置状态
+const climbProgress = ref(null);
+const visibleClimbProgress = computed(() =>
+  climbProgress.value?.tokenId === tokenStore.selectedToken?.id
+    ? climbProgress.value
+    : null,
+);
 const itemTimeout = ref(null); // 用于道具使用超时
 const mergeTimeout = ref(null); // 用于合成超时
 let componentDisposed = false;
 
 const createSessionCheck = (tokenId) => {
   const client = tokenStore.wsConnections?.[tokenId]?.client;
+  const socket = client?.socket;
   return () => {
     if (
       componentDisposed ||
       !client ||
       tokenStore.selectedToken?.id !== tokenId ||
       tokenStore.getWebSocketStatus(tokenId) !== "connected" ||
-      tokenStore.wsConnections?.[tokenId]?.client !== client
+      tokenStore.wsConnections?.[tokenId]?.client !== client ||
+      client.socket !== socket
     ) {
-      throw new Error("账号或连接已变化，请重新检查怪异塔状态");
+      throw Object.assign(new Error("账号或连接已变化，请重新检查怪异塔状态"), {
+        interrupted: true,
+      });
     }
   };
 };
-// 最后一次爬塔结果
-
 // 计算属性 - 从gameData中获取塔相关信息
 const evoTowerInfo = computed(() => {
   const data = tokenStore.gameData?.evoTowerInfo || null;
@@ -306,20 +317,6 @@ const isTowerConnected = computed(() => {
 
 const currentTowerId = computed(() => {
   return weirdTowerData.value?.towerId || 0;
-});
-
-// 已领取到的章号，与已通关章数不一致时游戏服会拒绝开战
-const rewardTowerId = computed(() => {
-  return weirdTowerData.value?.rewardTowerId || 0;
-});
-
-// 未领取的章节通关奖励数量：已通关章数(towerId / 10) - 已领章号
-const pendingChapterRewards = computed(() => {
-  const towerId = currentTowerId.value;
-  if (!towerId) {
-    return 0;
-  }
-  return Math.max(0, Math.floor(towerId / 10) - rewardTowerId.value);
 });
 
 const displayFloor = computed(() => {
@@ -808,176 +805,66 @@ const startTowerClimb = async () => {
     return;
   }
 
-  // 清除之前的超时
-  if (climbTimeout.value) {
-    clearTimeout(climbTimeout.value);
-    climbTimeout.value = null;
-  }
-
   isClimbSequence.value = true;
   isClimbing.value = true;
   stopFlag = false;
-  stopReason = null;
-  const canContinueAfterClimb = () =>
-    !stopFlag ||
-    (typeof stopReason !== "undefined" &&
-      (stopReason === "timeout" || stopReason === "manual"));
-  let climbCount = 0;
-  const maxClimb = normalizeWeirdTowerMaxClimb(maxClimbInput.value);
-  maxClimbInput.value = maxClimb;
-  // 设置超时保护，60秒后自动重置状态
-  climbTimeout.value = setTimeout(() => {
-    climbTimeout.value = null;
-    stopFlag = true;
-    stopReason = "timeout";
-    message.info("批量爬塔已超时自动停止");
-  }, 60000);
+  const limit = normalizeWeirdTowerMaxClimb(maxClimbInput.value);
+  maxClimbInput.value = limit;
+  const updateProgress = (progress) => {
+    climbProgress.value = { tokenId, ...progress };
+  };
+  updateProgress({ count: 0, limit, detail: "正在读取怪异塔状态。" });
 
   try {
-    // 爬塔前先补领未领取的章节奖励，否则 evotower_readyfight 会被拒绝（12200020）
-    await claimPendingChapterRewards(tokenId, checkSession);
+    const result = await runWeirdTowerClimb({
+      tokenStore,
+      tokenId,
+      limit,
+      checkSession,
+      shouldStop: () => stopFlag,
+      onProgress: updateProgress,
+      onLog: (text, type) => message[type](text),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    });
+    updateProgress(result);
+    isClimbing.value = false;
+    if (["interrupted", "closed"].includes(result.status)) return;
 
-    for (let i = 0; i < maxClimb; i++) {
-      if (stopFlag) break;
-
-      // 检查当前能量
-      checkSession();
-      const towerSnapshot = await tokenStore.sendMessageWithPromise(
-        tokenId,
-        "evotower_getinfo",
-        {},
-        5000,
-      );
-      checkSession();
-      if (stopFlag) break;
-      const currentEnergy = towerSnapshot?.evoTower?.energy;
-      if (!Number.isFinite(currentEnergy))
-        throw new Error("服务器未返回当前怪异塔体力");
-      if (currentEnergy <= 0) break;
-
-      // 准备战斗
-      await tokenStore.sendMessageWithPromise(
-        tokenId,
-        "evotower_readyfight",
-        {},
-        5000,
-      );
-      checkSession();
-      if (stopFlag) break;
-
-      // 执行战斗
-      await tokenStore.sendMessageWithPromise(
-        tokenId,
-        "evotower_fight",
-        {
-          battleNum: 1,
-          winNum: 1,
-        },
-        10000,
-      );
-      checkSession();
-
-      climbCount++;
-      message.success(`第${climbCount}次爬塔命令已发送`);
-      if (stopFlag) break;
-
-      // 更新爬塔信息
-      await getTowerInfo();
-      checkSession();
-
-      // 检查并领取每日任务奖励
-      const towerData = evoTowerInfo.value?.evoTower;
-      if (towerData && towerData.taskClaimMap) {
-        const now = new Date();
-        const year = now.getFullYear().toString().slice(2);
-        const month = (now.getMonth() + 1).toString().padStart(2, "0");
-        const day = now.getDate().toString().padStart(2, "0");
-        const dateKey = `${year}${month}${day}`;
-
-        const dailyTasks = towerData.taskClaimMap[dateKey] || {};
-        const taskIds = [1, 2, 3];
-
-        for (const taskId of taskIds) {
-          if (!dailyTasks[taskId]) {
-            checkSession();
-            await tokenStore
-              .sendMessageWithPromise(
-                tokenId,
-                "evotower_claimtask",
-                { taskId },
-                2000,
-              )
-              .then(() => {
-                message.success(`领取每日任务奖励 ${taskId} 成功`);
-              })
-              .catch(() => {
-                // 失败静默，可能是还没达到条件
-              });
-            // 稍微延时避免请求过快
-            await new Promise((r) => setTimeout(r, 200));
-          }
-        }
-      }
-
-      // 通关章节奖励：以 rewardTowerId 为准判断是否有未领取的章节
-      // （原按 (towerId % 10) + 1 === 1 判断，towerId 为 10 的整数倍时恒成立，
-      //   会重复发送领奖命令，且无法感知历史未领取的章节）
-      await claimPendingChapterRewards(tokenId, checkSession);
-
-      await new Promise((res) => setTimeout(res, 400)); // 每次间隔400毫秒
-    }
-    if (canContinueAfterClimb()) {
-      // 获取免费道具数量
-      checkSession();
-      const freeEnergyResult = await tokenStore.sendMessageWithPromise(
-        tokenId,
-        "mergebox_getinfo",
-        {
-          actType: 1,
-        },
-        5000,
-      );
-      checkSession();
-      if (freeEnergyResult?.mergeBox?.freeEnergy > 0) {
-        // 领取免费道具
-        await tokenStore.sendMessageWithPromise(
+    checkSession();
+    if (["limit", "energy", "stopped"].includes(result.status)) {
+      try {
+        const freeEnergyResult = await tokenStore.sendMessageWithPromise(
           tokenId,
-          "mergebox_claimfreeenergy",
-          {
-            actType: 1,
-          },
+          "mergebox_getinfo",
+          { actType: 1 },
           5000,
         );
-        message.success(
-          `成功领取免费道具${freeEnergyResult.mergeBox.freeEnergy}个！`,
-        );
-      }
-      await new Promise((res) => setTimeout(res, 500));
-    }
-    if (stopFlag) message.info(`爬塔已提前结束，本次爬塔 ${climbCount} 次`);
-    else message.success(`已自动爬塔${climbCount}次，体力已耗尽或达到上限。`);
-  } catch (error) {
-    message.error(`批量爬塔失败: ${error.message || "未知错误"}`);
-  } finally {
-    if (climbTimeout.value) {
-      clearTimeout(climbTimeout.value);
-      climbTimeout.value = null;
-    }
-    isClimbing.value = false;
-    try {
-      if (canContinueAfterClimb()) {
         checkSession();
-        await startUseItems({ tokenId, checkSession });
-        if (canContinueAfterClimb()) {
-          checkSession();
-          await autoMergeItems({ tokenId, checkSession });
+        const freeEnergy = freeEnergyResult?.mergeBox?.freeEnergy;
+        if (freeEnergy > 0) {
+          await tokenStore.sendMessageWithPromise(
+            tokenId,
+            "mergebox_claimfreeenergy",
+            { actType: 1 },
+            5000,
+            { beforeSend: checkSession },
+          );
+          message.success(`成功领取免费道具 ${freeEnergy} 个`);
         }
+      } catch (error) {
+        message.warning(`领取免费道具未完成：${error.message}`);
       }
-    } catch (error) {
-      message.warning(`后续操作未完成：${error.message || "未知错误"}`);
-    } finally {
-      isClimbSequence.value = false;
     }
+
+    checkSession();
+    await startUseItems({ tokenId, checkSession });
+    checkSession();
+    await autoMergeItems({ tokenId, checkSession });
+  } catch (error) {
+    message.warning(`后续操作未完成：${error.message}`);
+  } finally {
+    isClimbing.value = false;
+    isClimbSequence.value = false;
   }
 };
 
@@ -1008,51 +895,6 @@ const getTowerInfo = async () => {
   }
 };
 
-/**
- * 补领未领取的章节通关奖励
- *
- * towerId 是层号（如 240 表示已通关第 24 章），rewardTowerId 是已领取到的章号。
- * 两者不一致时 evotower_readyfight 会被游戏服拒绝并返回 12200020，导致爬塔无法开始，
- * 因此需在爬塔前先补齐。
- *
- * @param {string} tokenId - token id
- * @returns {Promise<number>} 实际补领的章节数
- */
-const claimPendingChapterRewards = async (tokenId, checkSession = () => {}) => {
-  let pending = pendingChapterRewards.value;
-  if (pending <= 0) {
-    return 0;
-  }
-
-  message.info(`检测到 ${pending} 个未领取的章节奖励，先行补领`);
-  let claimed = 0;
-  // The Stop button can change stopFlag while a request is in flight.
-  // eslint-disable-next-line no-unmodified-loop-condition
-  while (pending > 0 && !stopFlag) {
-    try {
-      checkSession();
-      await tokenStore.sendMessageWithPromise(
-        tokenId,
-        "evotower_claimreward",
-        {},
-        5000,
-      );
-      claimed++;
-      pending--;
-      await new Promise((r) => setTimeout(r, 300));
-    } catch (error) {
-      message.error(`领取章节奖励失败：${error?.message || error}`);
-      break;
-    }
-  }
-
-  if (claimed > 0) {
-    message.success(`已补领 ${claimed} 个章节通关奖励`);
-    await getTowerInfo();
-  }
-  return claimed;
-};
-
 // 监听WebSocket连接状态变化
 const wsStatus = computed(() => {
   if (!tokenStore.selectedToken) return "disconnected";
@@ -1075,7 +917,6 @@ watch(
   (newToken, oldToken) => {
     if (newToken?.id !== oldToken?.id) {
       stopFlag = true;
-      stopReason = "session-changed";
       stopItemFlag = true;
       stopMergeFlag = true;
       if (newToken) {
@@ -1105,7 +946,6 @@ onMounted(() => {
 onUnmounted(() => {
   componentDisposed = true;
   stopFlag = true;
-  stopReason = "disposed";
   stopItemFlag = true;
   stopMergeFlag = true;
 });
@@ -1534,6 +1374,19 @@ onUnmounted(() => {
     align-self: flex-start;
     margin-left: auto;
   }
+}
+
+.climb-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin: 0;
+  padding: var(--spacing-sm);
+  border-radius: var(--border-radius-medium);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
 }
 
 .climb-hint {

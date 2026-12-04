@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as blackMarketConfig from "../src/utils/batch/blackMarketConfig.js";
 import * as connectionManager from "../src/utils/batch/connectionManager.js";
 import * as dailyState from "../src/utils/dailyTaskState.js";
+import * as weirdTowerClimb from "../src/utils/weirdTowerClimb.js";
 import { loadModule } from "./helpers/loadModule.js";
 
 const immediateSetTimeout = (callback) => {
@@ -25,6 +26,7 @@ const { createTasksTower } = await loadModule(
     "@/utils/gameValue.js": { isSameGameValue: (a, b) => a === b },
     "../towerActId.js": { getTowerActId: () => 1 },
     "../towerClimbLimit.js": { normalizeWeirdTowerMaxClimb: (value) => value },
+    "../weirdTowerClimb.js": weirdTowerClimb,
     "./connectionManager.js": connectionManager,
   },
   { setTimeout: immediateSetTimeout },

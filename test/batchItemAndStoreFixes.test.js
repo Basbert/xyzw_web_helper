@@ -32,6 +32,7 @@ const { createTasksTower } = await loadModule(
     "@/utils/gameValue.js": { isSameGameValue: (a, b) => a === b },
     "../towerActId.js": { getTowerActId: () => 99 },
     "../towerClimbLimit.js": { normalizeWeirdTowerMaxClimb: (value) => value },
+    "../weirdTowerClimb.js": await import("../src/utils/weirdTowerClimb.js"),
     "./connectionManager.js": connectionManager,
   },
   { setTimeout: immediateSetTimeout },
@@ -609,26 +610,31 @@ test("Item 9: batchTopUpArena, climbTower, and climbWeirdTower restore original 
     ) < towerFix.events.findIndex((e) => e.type === "close"),
   );
 
-  // 3. climbWeirdTower interrupted mid-run
+  // 3. A missing battle acknowledgement leaves the batch pending.
   const weirdFix = createBatchDeps({
     onSend: async (_id, cmd) => {
-      if (cmd === "activity_get") {
-        return {
-          activity: {
-            towerActivity: { 99: { towerId: 1, energy: 2 } },
-          },
-        };
-      }
+      if (cmd === "evotower_getinfo")
+        return { evoTower: { energy: 2, towerId: 0, rewardTowerId: 0 } };
       if (cmd === "presetteam_getinfo") {
         return { presetTeamInfo: { useTeamId: 4 } };
       }
-      if (cmd === "activity_starttower") {
-        throw new Error("weird tower error");
-      }
+      if (cmd === "evotower_fight")
+        throw new Error("请求超时: evotower_fight (10000ms)");
       return {};
     },
   });
+  weirdFix.deps.weirdTowerMaxClimb = { value: 500 };
+  const weirdLogs = [];
+  weirdFix.deps.addLog = ({ message }) => weirdLogs.push(message);
   await createTasksTower(weirdFix.deps).climbWeirdTower();
+  assert.equal(
+    weirdFix.calls.filter(({ cmd }) => cmd === "evotower_fight").length,
+    1,
+  );
+  assert.equal(weirdFix.statuses.value.alpha, "pending");
+  assert.ok(
+    weirdLogs.some((line) => line.includes("0/500 次。 本场战斗结果未确认")),
+  );
   const weirdTeamSaves = weirdFix.events.filter(
     (e) => e.type === "send" && e.cmd === "presetteam_saveteam",
   );

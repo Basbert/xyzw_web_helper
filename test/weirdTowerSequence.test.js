@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { runWeirdTowerClimb } from "../src/utils/weirdTowerClimb.js";
 
 const component = await readFile(
   new URL("../src/components/Tower/WeirdTowerStatus.vue", import.meta.url),
@@ -43,23 +44,51 @@ function fixture({
   tokenSwitch = false,
   realFollowups = false,
   serverEnergy = 1,
+  limit = 1,
+  requestTime = 0,
+  onSend = () => {},
+  initialFloor = 0,
 } = {}) {
   const calls = [];
   const messages = [];
+  let clock = 0;
+  let nextTimer = 0;
+  const timeouts = new Map();
+  const advance = (ms) => {
+    clock += ms;
+    for (const [id, { callback, at }] of timeouts) {
+      if (at <= clock) {
+        timeouts.delete(id);
+        callback();
+      }
+    }
+  };
+  const tower = {
+    energy: serverEnergy,
+    lotteryLeftCnt: 2,
+    towerId: initialFloor,
+    rewardTowerId: Math.floor(initialFloor / 10),
+  };
   const tokenStore = {
     selectedToken: { id: "A" },
     wsConnections: { A: { client: {} } },
     getWebSocketStatus: () => "connected",
     async sendMessageWithPromise(id, cmd) {
       calls.push([cmd, id]);
+      advance(requestTime);
+      await onSend(cmd, tokenStore);
       if (cmd === "evotower_readyfight") {
         await ready();
         if (tokenSwitch) tokenStore.selectedToken = { id: "B" };
       }
       if (cmd === "mergebox_getinfo")
         return { mergeBox: { freeEnergy: 0, costTotalCnt: 0, gridMap: {} } };
-      if (cmd === "evotower_getinfo")
-        return { evoTower: { energy: serverEnergy, lotteryLeftCnt: 2 } };
+      if (cmd === "evotower_getinfo") return { evoTower: { ...tower } };
+      if (cmd === "evotower_fight") {
+        tower.energy--;
+        tower.towerId++;
+      }
+      if (cmd === "evotower_claimreward") tower.rewardTowerId++;
       return {};
     },
   };
@@ -74,16 +103,16 @@ function fixture({
     isClimbSequence: ref(false),
     isUsingItems: ref(false),
     isMerging: ref(false),
-    climbTimeout: ref(null),
+    climbProgress: ref(null),
     itemTimeout: ref(null),
     mergeTimeout: ref(null),
-    maxClimbInput: ref(1),
+    maxClimbInput: ref(limit),
     isWeirdTowerActivityOpen: ref(true),
     towerEnergy: ref(1),
     evoTowerInfo: ref({ evoTower: {} }),
     normalizeWeirdTowerMaxClimb: (value) => value,
+    runWeirdTowerClimb,
     isSameGameValue: (a, b) => a === b,
-    claimPendingChapterRewards: async () => {},
     getTowerInfo: async () => {},
     startUseItems: async ({ tokenId, checkSession }) => {
       checkSession();
@@ -95,10 +124,15 @@ function fixture({
     },
     message: new Proxy({}, { get: () => (text) => messages.push(text) }),
     setTimeout: (callback, ms) => {
-      if (ms !== 60000) callback();
-      return 1;
+      const id = ++nextTimer;
+      if (ms === 60000) timeouts.set(id, { callback, at: clock + ms });
+      else {
+        advance(ms);
+        callback();
+      }
+      return id;
     },
-    clearTimeout() {},
+    clearTimeout: (id) => timeouts.delete(id),
   };
   context.canClimb = {
     get value() {
@@ -110,7 +144,7 @@ function fixture({
     `${declarationsFor(realFollowups)}\nglobalThis.api = { startTowerClimb, stopClimbing };`,
     context,
   );
-  return { context, calls, messages, ...context.api };
+  return { context, calls, messages, elapsed: () => clock, ...context.api };
 }
 
 test("climb then use items then merge, once and on the same account", async () => {
@@ -125,6 +159,107 @@ test("climb then use items then merge, once and on the same account", async () =
     ],
   );
   assert.equal(f.context.isClimbSequence.value, false);
+});
+
+test("batches of 100 and 500 fights keep progressing well past one minute", async () => {
+  for (const limit of [100, 500]) {
+    const f = fixture({ limit, serverEnergy: 501, requestTime: 600 });
+    await f.startTowerClimb();
+    assert.ok(f.elapsed() > 60000);
+    assert.equal(
+      f.calls.filter(([cmd]) => cmd === "evotower_fight").length,
+      limit,
+    );
+    assert.equal(f.context.climbProgress.value.count, limit);
+    assert.match(f.context.climbProgress.value.detail, /达到本次设定次数/);
+  }
+});
+
+test("running out of energy shows the actual count and stopping reason", async () => {
+  const f = fixture({ limit: 100, serverEnergy: 2 });
+  await f.startTowerClimb();
+  assert.equal(f.context.climbProgress.value.count, 2);
+  assert.equal(f.context.climbProgress.value.limit, 100);
+  assert.match(f.context.climbProgress.value.detail, /小鱼干已用完/);
+});
+
+test("a chapter reward is claimed before the next fight is prepared", async () => {
+  const f = fixture({ limit: 2, serverEnergy: 3, initialFloor: 9 });
+  await f.startTowerClimb();
+  assert.deepEqual(
+    f.calls
+      .map(([cmd]) => cmd)
+      .filter((cmd) =>
+        [
+          "evotower_readyfight",
+          "evotower_fight",
+          "evotower_claimreward",
+        ].includes(cmd),
+      ),
+    [
+      "evotower_readyfight",
+      "evotower_fight",
+      "evotower_claimreward",
+      "evotower_readyfight",
+      "evotower_fight",
+    ],
+  );
+});
+
+test("a read timeout and explicit fight rate limit can recover within the same run", async () => {
+  let reads = 0;
+  let fights = 0;
+  const f = fixture({
+    onSend: (command) => {
+      if (command === "evotower_getinfo" && ++reads === 1)
+        throw new Error("请求超时: evotower_getinfo (5000ms)");
+      if (command === "evotower_fight" && ++fights === 1)
+        throw new Error("服务器错误: 200400 - 操作太快，请稍后再试");
+    },
+  });
+  await f.startTowerClimb();
+  assert.equal(fights, 2);
+  assert.equal(
+    f.calls.filter(([cmd]) => cmd === "evotower_readyfight").length,
+    1,
+  );
+  assert.equal(f.context.climbProgress.value.count, 1);
+  assert.ok(f.elapsed() >= 2800);
+});
+
+test("a fight without an acknowledgement stops the sequence without repeating it", async () => {
+  const f = fixture({
+    limit: 100,
+    serverEnergy: 2,
+    onSend: (command) => {
+      if (command === "evotower_fight")
+        throw new Error("请求超时: evotower_fight (10000ms)");
+    },
+  });
+  await f.startTowerClimb();
+  assert.equal(f.calls.filter(([cmd]) => cmd === "evotower_fight").length, 1);
+  assert.equal(f.context.climbProgress.value.count, 0);
+  assert.match(f.context.climbProgress.value.detail, /本场战斗结果未确认/);
+});
+
+test("persistent rate limiting stops once the short backoff budget is exhausted", async () => {
+  const f = fixture({
+    limit: 500,
+    onSend: (command) => {
+      if (command === "evotower_readyfight")
+        throw new Error("服务器错误: 200400 - 操作太快，请稍后再试");
+    },
+  });
+  await f.startTowerClimb();
+  assert.equal(
+    f.calls.filter(([cmd]) => cmd === "evotower_readyfight").length,
+    3,
+  );
+  assert.equal(
+    f.calls.some(([cmd]) => cmd === "evotower_fight"),
+    false,
+  );
+  assert.match(f.context.climbProgress.value.detail, /持续限流/);
 });
 
 test("actual follow-ups use server items before checking for merges", async () => {
@@ -213,7 +348,22 @@ test("switching account before follow-ups prevents actions on the newly selected
     f.calls.some(([cmd]) => ["evotower_fight", "use", "merge"].includes(cmd)),
     false,
   );
-  assert.ok(f.messages.some((text) => text.includes("后续操作未完成")));
+  assert.match(f.context.climbProgress.value.detail, /账号或连接已变化/);
+});
+
+test("a new socket on the same client is still a different session", async () => {
+  const f = fixture({
+    onSend: (command, tokenStore) => {
+      if (command === "evotower_readyfight")
+        tokenStore.wsConnections.A.client.socket = {};
+    },
+  });
+  await f.startTowerClimb();
+  assert.equal(
+    f.calls.some(([cmd]) => cmd === "evotower_fight"),
+    false,
+  );
+  assert.match(f.context.climbProgress.value.detail, /账号或连接已变化/);
 });
 
 test("a second click cannot start an overlapping sequence", async () => {

@@ -483,6 +483,7 @@ test("Fix #3 & #6: Tower and Arena TopUp reject invalid useTeamId and downgrade 
       "@/utils/gameValue.js": { isSameGameValue: (a, b) => a === b },
       "../towerActId.js": { getTowerActId: () => 1 },
       "../towerClimbLimit.js": { normalizeWeirdTowerMaxClimb: () => 1 },
+      "../weirdTowerClimb.js": await import("../src/utils/weirdTowerClimb.js"),
     },
   );
 
@@ -977,7 +978,7 @@ test("Fix #5: connectionManager neither adopts nor closes user connection when c
   assert.equal(closedDirect.length, 0);
 });
 
-test("Fix #7: WeirdTowerStatus runs follow-up items and merge after timeout or manual stop", async () => {
+test("WeirdTowerStatus finishes items and merge after reaching the limit or a manual stop", async () => {
   const timeouts = [];
   const makeTestEnv = async () => {
     timeouts.length = 0;
@@ -1043,6 +1044,8 @@ test("Fix #7: WeirdTowerStatus runs follow-up items and merge after timeout or m
           createTowerPurchaseSession: () => ({}),
           purchaseTowerEnergy: async () => {},
         },
+        "@/utils/weirdTowerClimb.js":
+          await import("../src/utils/weirdTowerClimb.js"),
       },
       {
         Date: createFixedDate("2025-12-13T12:00:00Z"),
@@ -1053,21 +1056,18 @@ test("Fix #7: WeirdTowerStatus runs follow-up items and merge after timeout or m
     return { bindings, cmds, fightGate, fightEntered, cleanup };
   };
 
-  // Timeout path -> executes follow-ups
+  // A long first fight is still governed by the request deadline.
   {
     const { bindings, cmds, fightGate, fightEntered, cleanup } =
       await makeTestEnv();
     try {
       const run = bindings.startTowerClimb();
       await Promise.race([fightEntered.promise, run]);
-      assert.equal(timeouts.length, 1);
-      timeouts[0].fn();
+      assert.equal(timeouts.length, 0);
       fightGate.resolve();
       await run;
-      assert.ok(
-        cmds.some((c) => c.cmd === "mergebox_getinfo"),
-        "timeout stop should proceed to follow-up item check and merge",
-      );
+      assert.equal(cmds.filter((c) => c.cmd === "evotower_fight").length, 5);
+      assert.ok(cmds.some((c) => c.cmd === "mergebox_getinfo"));
     } finally {
       cleanup();
     }

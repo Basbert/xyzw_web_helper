@@ -3,6 +3,7 @@ import { test } from "node:test";
 import * as connectionManager from "../src/utils/batch/connectionManager.js";
 import { createTasksArena } from "../src/utils/batch/tasksArena.js";
 import * as dailyState from "../src/utils/dailyTaskState.js";
+import * as weirdTowerClimb from "../src/utils/weirdTowerClimb.js";
 import { loadModule } from "./helpers/loadModule.js";
 
 const { createTasksItem } = await loadModule(
@@ -19,6 +20,7 @@ const { createTasksTower } = await loadModule(
     "@/utils/gameValue.js": { isSameGameValue: (a, b) => a === b },
     "../towerActId.js": { getTowerActId: () => 1 },
     "../towerClimbLimit.js": { normalizeWeirdTowerMaxClimb: (value) => value },
+    "../weirdTowerClimb.js": weirdTowerClimb,
     "./connectionManager.js": connectionManager,
   },
   {
