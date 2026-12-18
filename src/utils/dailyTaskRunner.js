@@ -66,6 +66,19 @@ function listFollowUps(items) {
   }));
 }
 
+function getBottleStatus(role, client) {
+  const stopTime = role?.bottleHelpers?.helperStopTime;
+  const serverTime = client?.serverTime;
+  if (Number.isFinite(stopTime) && stopTime <= 0) return "stopped";
+  if (
+    !Number.isFinite(stopTime) ||
+    !Number.isFinite(serverTime) ||
+    serverTime <= 0
+  )
+    return "unknown";
+  return stopTime > serverTime / 1000 ? "running" : "stopped";
+}
+
 const getTodayBossId = (dailyTime) => {
   const DAY_BOSS_MAP = [9904, 9905, 9901, 9902, 9903, 9904, 9905]; // 周日~周六
   const dayOfWeek = new Date((dailyTime + 8 * 60 * 60) * 1000).getUTCDay();
@@ -624,35 +637,31 @@ export class DailyTaskRunner {
       });
     }
 
-    if (!isTaskCompleted(14) && settings.claimBottle) {
+    if (settings.claimBottle) {
+      let bottleReady = false;
       taskList.push({
-        name: "处理盐罐（重启并领奖）",
-        condition: 14,
+        name: "检查并启动盐罐",
+        followUpName: "检查盐罐计时",
         execute: async () => {
           const freshRole = await this.refreshServerRole(tokenId);
-          const isConfirmedRunning = (roleSnapshot) => {
-            const stopSec = roleSnapshot?.bottleHelpers?.helperStopTime;
-            const srvMs =
-              this.tokenStore.wsConnections?.[tokenId]?.client?.serverTime;
-            return (
-              Number.isFinite(stopSec) &&
-              Number.isFinite(srvMs) &&
-              srvMs > 0 &&
-              stopSec > srvMs / 1000
+          const readStatus = (role) =>
+            getBottleStatus(
+              role,
+              this.tokenStore.wsConnections?.[tokenId]?.client,
             );
-          };
-          const isConfirmedStopped = (roleSnapshot) => {
-            const stopSec = roleSnapshot?.bottleHelpers?.helperStopTime;
-            const srvMs =
-              this.tokenStore.wsConnections?.[tokenId]?.client?.serverTime;
-            return (
-              Number.isFinite(stopSec) &&
-              Number.isFinite(srvMs) &&
-              srvMs > 0 &&
-              stopSec <= srvMs / 1000
+          const status = readStatus(freshRole);
+          const confirmedStopped = status === "stopped";
+
+          // The harvest goal and the running timer have independent lifecycles.
+          if (isTaskCompleted(14) && !confirmedStopped) {
+            this.log(
+              status === "running"
+                ? "盐罐已在运行，今日收获任务已达成，跳过重启"
+                : "今日收获任务已达成，盐罐运行状态待核对",
+              status === "running" ? "info" : "warning",
             );
-          };
-          const confirmedStopped = isConfirmedStopped(freshRole);
+            return skippedStep;
+          }
 
           let stopAttempted = false;
           let stopConfirmed = false;
@@ -689,7 +698,7 @@ export class DailyTaskRunner {
             await this.waitInterruptible(this.delaySettings.commandDelay);
             this.throwIfInterrupted();
           } finally {
-            if (stopAttempted && !startConfirmed) {
+            if ((stopAttempted || startAttempted) && !startConfirmed) {
               if (!this.connection?.isIntact()) {
                 this.log(
                   stopConfirmed
@@ -712,10 +721,11 @@ export class DailyTaskRunner {
                       this.tokenStore.sendGetRoleInfo(tokenId, {}, 2),
                     );
                     const verifiedRole = verifyResp?.role;
-                    if (isConfirmedRunning(verifiedRole)) {
+                    const verifiedStatus = readStatus(verifiedRole);
+                    if (verifiedStatus === "running") {
                       startConfirmed = true;
                       this.log("服务器确认盐罐已在运行，无需重复启动", "info");
-                    } else if (isConfirmedStopped(verifiedRole)) {
+                    } else if (verifiedStatus === "stopped") {
                       shouldSendRestart = true;
                     } else {
                       this.log(
@@ -758,14 +768,24 @@ export class DailyTaskRunner {
           }
 
           this.throwIfInterrupted();
-          await this.executeGameCommand(
-            tokenId,
-            "bottlehelper_claim",
-            {},
-            "领取盐罐奖励",
-          );
+          bottleReady = true;
         },
       });
+      if (!isTaskCompleted(14)) {
+        taskList.push({
+          name: "领取盐罐奖励",
+          condition: 14,
+          execute: () =>
+            bottleReady
+              ? this.executeGameCommand(
+                  tokenId,
+                  "bottlehelper_claim",
+                  {},
+                  "领取盐罐奖励",
+                )
+              : defer("盐罐启动未确认，暂缓领奖。"),
+        });
+      }
     }
 
     // 2. 竞技场
@@ -1383,6 +1403,24 @@ export class DailyTaskRunner {
     const statuses = new Map(
       serverTasks.map((task) => [task.condition, task.status]),
     );
+    if (settings.claimBottle) {
+      const status = getBottleStatus(
+        this.roleData,
+        this.tokenStore.wsConnections?.[tokenId]?.client,
+      );
+      if (status !== "running") {
+        addFollowUp(
+          followUps,
+          "检查盐罐计时",
+          status === "stopped"
+            ? "游戏显示盐罐计时已停止，请检查并启动。"
+            : "服务器未提供完整盐罐状态，运行情况待核对。",
+        );
+      } else {
+        followUps.delete("检查盐罐计时");
+        this.log("服务器确认盐罐正在计时", "success");
+      }
+    }
     let supplementalIncomplete = followUps.size;
     summary.remainingTasks = 0;
     summary.unclaimedTasks = 0;

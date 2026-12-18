@@ -179,6 +179,141 @@ function fixture(progress = {}) {
   };
 }
 
+function bottleFixture(progress, running = false) {
+  const f = fixture({ 14: progress });
+  const now = 1700000100;
+  f.store.wsConnections["account-a"].client.serverTime = now * 1000;
+  f.role.bottleHelpers = { helperStopTime: running ? now + 3600 : 0 };
+  const send = f.store.sendMessageWithPromise;
+  f.store.sendMessageWithPromise = async (id, cmd, params) => {
+    const result = await send(id, cmd, params);
+    if (cmd === "bottlehelper_stop") f.role.bottleHelpers.helperStopTime = 0;
+    if (cmd === "bottlehelper_start")
+      f.role.bottleHelpers.helperStopTime = now + 3600;
+    if (cmd === "bottlehelper_claim") f.role.dailyTask.complete[14] = 1;
+    return result;
+  };
+  f.bottleCommands = () =>
+    f.calls
+      .map(({ cmd }) => cmd)
+      .filter((cmd) => cmd.startsWith("bottlehelper_"));
+  return f;
+}
+
+test("a stopped salt jar starts even when the harvest goal is already reached or claimed", async () => {
+  for (const progress of [1, -1]) {
+    const f = bottleFixture(progress);
+    const runSettings = { ...settings, claimBottle: true };
+    await f.runner().run("account-a", {}, runSettings);
+    await f.runner().run("account-a", {}, runSettings);
+    assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
+    assert.equal(f.role.dailyTask.complete[14], -1);
+  }
+});
+
+test("a running salt jar with a completed goal is left alone, and the disabled setting is respected", async () => {
+  for (const [running, enabled] of [
+    [true, true],
+    [false, false],
+  ]) {
+    const f = bottleFixture(-1, running);
+    const result = await f
+      .runner()
+      .run("account-a", {}, { ...settings, claimBottle: enabled });
+    assert.deepEqual(f.bottleCommands(), []);
+    assert.equal(
+      result.followUps.some(({ name }) => name === "检查盐罐计时"),
+      false,
+    );
+  }
+});
+
+test("an explicitly zero salt jar timer can be started even before the server clock is available", async () => {
+  const f = bottleFixture(-1);
+  f.store.wsConnections["account-a"].client.serverTime = null;
+  await f.runner().run("account-a", {}, { ...settings, claimBottle: true });
+  assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
+});
+
+test("a pending harvest still restarts and claims in the original order", async () => {
+  const f = bottleFixture(0, true);
+  const result = await f
+    .runner()
+    .run("account-a", {}, { ...settings, claimBottle: true });
+  assert.deepEqual(f.bottleCommands(), [
+    "bottlehelper_stop",
+    "bottlehelper_start",
+    "bottlehelper_claim",
+  ]);
+  assert.equal(f.role.dailyTask.complete[14], -1);
+  assert.equal(
+    result.followUps.some(({ name }) => name === "检查盐罐计时"),
+    false,
+  );
+});
+
+test("a start acknowledgement without a running timer remains in the final follow-up list", async () => {
+  const f = bottleFixture(-1);
+  const send = f.store.sendMessageWithPromise;
+  f.store.sendMessageWithPromise = async (...args) => {
+    const result = await send(...args);
+    if (args[1] === "bottlehelper_start")
+      f.role.bottleHelpers.helperStopTime = 0;
+    return result;
+  };
+  const result = await f
+    .runner()
+    .run("account-a", {}, { ...settings, claimBottle: true });
+  assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
+  assert.ok(
+    result.followUps.some(
+      ({ name, detail }) =>
+        name === "检查盐罐计时" && detail.includes("计时已停止"),
+    ),
+  );
+  assert.ok(result.incomplete > 0);
+});
+
+test("an unknown bottle state for a completed harvest is reported without blind writes", async () => {
+  const f = bottleFixture(-1);
+  delete f.role.bottleHelpers;
+  const result = await f
+    .runner()
+    .run("account-a", {}, { ...settings, claimBottle: true });
+  assert.deepEqual(f.bottleCommands(), []);
+  assert.ok(
+    result.followUps.some(
+      ({ name, detail }) =>
+        name === "检查盐罐计时" && detail.includes("未提供完整"),
+    ),
+  );
+});
+
+test("a lost start acknowledgement on an initially stopped salt jar only retries after verification", async () => {
+  for (const applied of [true, false]) {
+    const f = bottleFixture(-1);
+    const send = f.store.sendMessageWithPromise;
+    let attempts = 0;
+    f.store.sendMessageWithPromise = async (...args) => {
+      const result = await send(...args);
+      if (args[1] === "bottlehelper_start" && ++attempts === 1) {
+        if (!applied) f.role.bottleHelpers.helperStopTime = 0;
+        throw new Error("请求超时");
+      }
+      return result;
+    };
+    await assert.rejects(
+      f.runner().run("account-a", {}, { ...settings, claimBottle: true }),
+      /请求超时/,
+    );
+    assert.equal(attempts, applied ? 1 : 2);
+    assert.ok(
+      f.role.bottleHelpers.helperStopTime >
+        f.store.wsConnections["account-a"].client.serverTime / 1000,
+    );
+  }
+});
+
 test("completed-but-unclaimed tasks only claim their configured task IDs", async () => {
   const f = fixture({ 6: 3, 7: 20, 12: 1 });
   await f.runner().run("account-a", {}, settings);
