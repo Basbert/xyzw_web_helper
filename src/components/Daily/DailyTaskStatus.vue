@@ -169,10 +169,17 @@
 
           <div class="setting-switches">
             <div class="switch-row">
-              <span class="switch-label">领罐子</span>
+              <span class="switch-label">自动启动盐罐</span>
+              <n-switch
+                v-model:value="settings.startBottle"
+                aria-label="自动启动盐罐"
+              />
+            </div>
+            <div class="switch-row">
+              <span class="switch-label">收获盐罐</span>
               <n-switch
                 v-model:value="settings.claimBottle"
-                aria-label="领罐子"
+                aria-label="收获盐罐"
               />
             </div>
 

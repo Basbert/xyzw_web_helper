@@ -1244,6 +1244,7 @@ const currentSettings = reactive({
   towerFormation: 1,
   bossFormation: 1,
   bossTimes: 2,
+  startBottle: true,
   claimBottle: true,
   payRecruit: true,
   openBox: true,
@@ -1269,6 +1270,7 @@ const currentTemplateName = ref("");
 const currentTemplateId = ref(null); // 用于编辑现有模板
 const TEMPLATE_INHERIT = "inherit";
 const OPTIONAL_TEMPLATE_KEYS = [
+  "startBottle",
   "claimLegacy",
   "weeklyQuizEnabled",
   "apexGuessEnabled",
@@ -1279,6 +1281,7 @@ const BASE_TEMPLATE_DEFAULTS = {
   towerFormation: 1,
   bossFormation: 1,
   bossTimes: 2,
+  startBottle: TEMPLATE_INHERIT,
   claimBottle: true,
   payRecruit: true,
   openBox: true,

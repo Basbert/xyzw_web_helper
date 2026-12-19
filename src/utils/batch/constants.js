@@ -114,6 +114,7 @@ export const defaultSettings = {
   towerFormation: 1,
   bossFormation: 1,
   bossTimes: 2,
+  startBottle: true,
   claimBottle: true,
   payRecruit: true,
   openBox: true,

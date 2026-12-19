@@ -119,7 +119,11 @@ watch(
         </div>
         <div class="setting-switches">
           <div class="switch-row">
-            <span class="switch-label">领罐子</span>
+            <span class="switch-label">自动启动盐罐</span>
+            <n-switch v-model:value="settingsDraft.startBottle" />
+          </div>
+          <div class="switch-row">
+            <span class="switch-label">收获盐罐</span>
             <n-switch v-model:value="settingsDraft.claimBottle" />
           </div>
           <div class="switch-row">

@@ -135,7 +135,16 @@ const handleSelectGroupForApply = (groupId) => {
         </div>
         <div class="setting-switches">
           <div class="switch-row">
-            <span class="switch-label">领罐子</span>
+            <span class="switch-label">自动启动盐罐</span>
+            <n-select
+              v-model:value="templateDraft.startBottle"
+              :options="optionalSwitchOptions"
+              size="small"
+              style="width: 140px"
+            />
+          </div>
+          <div class="switch-row">
+            <span class="switch-label">收获盐罐</span>
             <n-switch v-model:value="templateDraft.claimBottle" />
           </div>
           <div class="switch-row">

@@ -478,6 +478,144 @@ export class DailyTaskRunner {
     const taskList = [];
     const followUps = new Map();
 
+    // Start the timer before unrelated tasks can interrupt the run.
+    if (settings.startBottle ?? DAILY_TASK_DEFAULTS.startBottle) {
+      taskList.push({
+        name: "检查并启动盐罐",
+        followUpName: "检查盐罐计时",
+        execute: async () => {
+          const freshRole = await this.refreshServerRole(tokenId);
+          const readStatus = (role) =>
+            getBottleStatus(
+              role,
+              this.tokenStore.wsConnections?.[tokenId]?.client,
+            );
+          const status = readStatus(freshRole);
+          const confirmedStopped = status === "stopped";
+
+          // The harvest goal and the running timer have independent lifecycles.
+          if (
+            (!settings.claimBottle || isTaskCompleted(14)) &&
+            !confirmedStopped
+          ) {
+            this.log(
+              status === "running"
+                ? "盐罐已在运行，无需重启"
+                : "盐罐运行状态待核对",
+              status === "running" ? "info" : "warning",
+            );
+            return skippedStep;
+          }
+
+          let stopAttempted = false;
+          let stopConfirmed = false;
+          let startAttempted = false;
+          let startConfirmed = false;
+          try {
+            if (!confirmedStopped) {
+              this.throwIfInterrupted();
+              this.log("执行: 停止盐罐计时");
+              this.roleStateDirty = true;
+              stopAttempted = true;
+              await this.tokenStore.sendMessageWithPromise(
+                tokenId,
+                "bottlehelper_stop",
+                {},
+                8000,
+              );
+              stopConfirmed = true;
+              await this.waitInterruptible(this.delaySettings.commandDelay);
+              this.throwIfInterrupted();
+            }
+
+            this.throwIfInterrupted();
+            this.log("执行: 开始盐罐计时");
+            this.roleStateDirty = true;
+            startAttempted = true;
+            await this.tokenStore.sendMessageWithPromise(
+              tokenId,
+              "bottlehelper_start",
+              {},
+              8000,
+            );
+            startConfirmed = true;
+            await this.waitInterruptible(this.delaySettings.commandDelay);
+            this.throwIfInterrupted();
+          } finally {
+            if ((stopAttempted || startAttempted) && !startConfirmed) {
+              if (!this.connection?.isIntact()) {
+                this.log(
+                  stopConfirmed
+                    ? "原连接已断开，盐罐已停止且无法确认重启状态，请重新连接或在游戏内手动检查盐罐"
+                    : "原连接已断开，盐罐可能已停止且无法确认重启状态，请重新连接或在游戏内手动检查盐罐",
+                  "error",
+                );
+              } else {
+                this.finishingCriticalStep = true;
+                try {
+                  let shouldSendRestart = stopConfirmed && !startAttempted;
+                  if (!shouldSendRestart) {
+                    this.log(
+                      startAttempted
+                        ? "盐罐启动请求已发出但结果未确认，正在原连接查询盐罐状态..."
+                        : "盐罐停止请求已发出但结果未确认，正在原连接查询盐罐状态...",
+                      "warning",
+                    );
+                    const verifyResp = await this.sendRequest(() =>
+                      this.tokenStore.sendGetRoleInfo(tokenId, {}, 2),
+                    );
+                    const verifiedRole = verifyResp?.role;
+                    const verifiedStatus = readStatus(verifiedRole);
+                    if (verifiedStatus === "running") {
+                      startConfirmed = true;
+                      this.log("服务器确认盐罐已在运行，无需重复启动", "info");
+                    } else if (verifiedStatus === "stopped") {
+                      shouldSendRestart = true;
+                    } else {
+                      this.log(
+                        "无法从服务器确认盐罐运行状态，为避免重复发包不再自动补发，请在游戏内检查盐罐",
+                        "warning",
+                      );
+                    }
+                  }
+
+                  if (shouldSendRestart) {
+                    this.log(
+                      "盐罐已停止，正在原连接上完成盐罐重启收尾...",
+                      "warning",
+                    );
+                    await this.executeGameCommand(
+                      tokenId,
+                      "bottlehelper_start",
+                      {},
+                      "重启盐罐收尾",
+                    );
+                    startConfirmed = true;
+                  }
+                } catch (restartError) {
+                  this.log(
+                    `盐罐状态核对或重启收尾未确认，请在游戏内手动检查盐罐状态: ${restartError.message}`,
+                    "error",
+                  );
+                } finally {
+                  this.finishingCriticalStep = false;
+                }
+              }
+            }
+            if ((confirmedStopped || stopAttempted) && !startConfirmed) {
+              addFollowUp(
+                followUps,
+                "检查盐罐计时",
+                "本轮未确认盐罐重新开始计时，请在游戏内核对。",
+              );
+            }
+          }
+
+          this.throwIfInterrupted();
+        },
+      });
+    }
+
     // 1. 基础任务
     if (!isTaskCompleted(2)) {
       taskList.push({
@@ -637,155 +775,18 @@ export class DailyTaskRunner {
       });
     }
 
-    if (settings.claimBottle) {
-      let bottleReady = false;
+    if (settings.claimBottle && !isTaskCompleted(14)) {
       taskList.push({
-        name: "检查并启动盐罐",
-        followUpName: "检查盐罐计时",
-        execute: async () => {
-          const freshRole = await this.refreshServerRole(tokenId);
-          const readStatus = (role) =>
-            getBottleStatus(
-              role,
-              this.tokenStore.wsConnections?.[tokenId]?.client,
-            );
-          const status = readStatus(freshRole);
-          const confirmedStopped = status === "stopped";
-
-          // The harvest goal and the running timer have independent lifecycles.
-          if (isTaskCompleted(14) && !confirmedStopped) {
-            this.log(
-              status === "running"
-                ? "盐罐已在运行，今日收获任务已达成，跳过重启"
-                : "今日收获任务已达成，盐罐运行状态待核对",
-              status === "running" ? "info" : "warning",
-            );
-            return skippedStep;
-          }
-
-          let stopAttempted = false;
-          let stopConfirmed = false;
-          let startAttempted = false;
-          let startConfirmed = false;
-          try {
-            if (!confirmedStopped) {
-              this.throwIfInterrupted();
-              this.log("执行: 停止盐罐计时");
-              this.roleStateDirty = true;
-              stopAttempted = true;
-              await this.tokenStore.sendMessageWithPromise(
-                tokenId,
-                "bottlehelper_stop",
-                {},
-                8000,
-              );
-              stopConfirmed = true;
-              await this.waitInterruptible(this.delaySettings.commandDelay);
-              this.throwIfInterrupted();
-            }
-
-            this.throwIfInterrupted();
-            this.log("执行: 开始盐罐计时");
-            this.roleStateDirty = true;
-            startAttempted = true;
-            await this.tokenStore.sendMessageWithPromise(
-              tokenId,
-              "bottlehelper_start",
-              {},
-              8000,
-            );
-            startConfirmed = true;
-            await this.waitInterruptible(this.delaySettings.commandDelay);
-            this.throwIfInterrupted();
-          } finally {
-            if ((stopAttempted || startAttempted) && !startConfirmed) {
-              if (!this.connection?.isIntact()) {
-                this.log(
-                  stopConfirmed
-                    ? "原连接已断开，盐罐已停止且无法确认重启状态，请重新连接或在游戏内手动检查盐罐"
-                    : "原连接已断开，盐罐可能已停止且无法确认重启状态，请重新连接或在游戏内手动检查盐罐",
-                  "error",
-                );
-              } else {
-                this.finishingCriticalStep = true;
-                try {
-                  let shouldSendRestart = stopConfirmed && !startAttempted;
-                  if (!shouldSendRestart) {
-                    this.log(
-                      startAttempted
-                        ? "盐罐启动请求已发出但结果未确认，正在原连接查询盐罐状态..."
-                        : "盐罐停止请求已发出但结果未确认，正在原连接查询盐罐状态...",
-                      "warning",
-                    );
-                    const verifyResp = await this.sendRequest(() =>
-                      this.tokenStore.sendGetRoleInfo(tokenId, {}, 2),
-                    );
-                    const verifiedRole = verifyResp?.role;
-                    const verifiedStatus = readStatus(verifiedRole);
-                    if (verifiedStatus === "running") {
-                      startConfirmed = true;
-                      this.log("服务器确认盐罐已在运行，无需重复启动", "info");
-                    } else if (verifiedStatus === "stopped") {
-                      shouldSendRestart = true;
-                    } else {
-                      this.log(
-                        "无法从服务器确认盐罐运行状态，为避免重复发包不再自动补发，请在游戏内检查盐罐",
-                        "warning",
-                      );
-                    }
-                  }
-
-                  if (shouldSendRestart) {
-                    this.log(
-                      "盐罐已停止，正在原连接上完成盐罐重启收尾...",
-                      "warning",
-                    );
-                    await this.executeGameCommand(
-                      tokenId,
-                      "bottlehelper_start",
-                      {},
-                      "重启盐罐收尾",
-                    );
-                    startConfirmed = true;
-                  }
-                } catch (restartError) {
-                  this.log(
-                    `盐罐状态核对或重启收尾未确认，请在游戏内手动检查盐罐状态: ${restartError.message}`,
-                    "error",
-                  );
-                } finally {
-                  this.finishingCriticalStep = false;
-                }
-              }
-            }
-            if ((confirmedStopped || stopAttempted) && !startConfirmed) {
-              addFollowUp(
-                followUps,
-                "检查盐罐计时",
-                "本轮未确认盐罐重新开始计时，请在游戏内核对。",
-              );
-            }
-          }
-
-          this.throwIfInterrupted();
-          bottleReady = true;
-        },
+        name: "领取盐罐奖励",
+        condition: 14,
+        execute: () =>
+          this.executeGameCommand(
+            tokenId,
+            "bottlehelper_claim",
+            {},
+            "领取盐罐奖励",
+          ),
       });
-      if (!isTaskCompleted(14)) {
-        taskList.push({
-          name: "领取盐罐奖励",
-          condition: 14,
-          execute: () =>
-            bottleReady
-              ? this.executeGameCommand(
-                  tokenId,
-                  "bottlehelper_claim",
-                  {},
-                  "领取盐罐奖励",
-                )
-              : defer("盐罐启动未确认，暂缓领奖。"),
-        });
-      }
     }
 
     // 2. 竞技场
@@ -1403,16 +1404,16 @@ export class DailyTaskRunner {
     const statuses = new Map(
       serverTasks.map((task) => [task.condition, task.status]),
     );
-    if (settings.claimBottle) {
-      const status = getBottleStatus(
-        this.roleData,
-        this.tokenStore.wsConnections?.[tokenId]?.client,
-      );
-      if (status !== "running") {
+    const bottleStatus = getBottleStatus(
+      this.roleData,
+      this.tokenStore.wsConnections?.[tokenId]?.client,
+    );
+    if (settings.startBottle ?? DAILY_TASK_DEFAULTS.startBottle) {
+      if (bottleStatus !== "running") {
         addFollowUp(
           followUps,
           "检查盐罐计时",
-          status === "stopped"
+          bottleStatus === "stopped"
             ? "游戏显示盐罐计时已停止，请检查并启动。"
             : "服务器未提供完整盐罐状态，运行情况待核对。",
         );
@@ -1435,11 +1436,16 @@ export class DailyTaskRunner {
       if (state.status === "pending") {
         summary.remainingTasks++;
         const disabled = settings[goalSettings[state.condition]] === false;
-        const note = disabled
-          ? state.condition === 4
-            ? " 付费招募已关闭。"
-            : " 该项自动执行已关闭。"
-          : "";
+        let note = "";
+        if (disabled) {
+          if (state.condition === 4) note = " 付费招募已关闭。";
+          else if (state.condition === 14)
+            note =
+              bottleStatus === "running"
+                ? " 自动收获已关闭，盐罐正在计时。"
+                : " 自动收获已关闭。";
+          else note = " 该项自动执行已关闭。";
+        }
         addFollowUp(
           followUps,
           label,

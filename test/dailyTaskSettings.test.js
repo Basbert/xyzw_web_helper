@@ -178,6 +178,27 @@ test("legacy token settings are migrated to the stable role identity", () => {
   );
 });
 
+test("legacy harvesting preferences are retained while automatic salt startup defaults to enabled", () => {
+  const storage = memoryStorage();
+  const role = { id: "old", roleId: "role-a" };
+  storage.setItem(
+    "daily-settings:old",
+    JSON.stringify({ claimBottle: false, payRecruit: false }),
+  );
+  const store = reactive({ selectedToken: role, gameTokens: [role] });
+  const binding = bind(store, storage);
+  assert.equal(binding.settings.startBottle, true);
+  assert.equal(binding.settings.claimBottle, false);
+  assert.equal(binding.settings.payRecruit, false);
+  binding.settings.startBottle = false;
+  binding.settings.claimBottle = true;
+  binding.stop();
+  const saved = readDailyTaskSettingsForExecution(role, [role], storage);
+  assert.equal(saved.startBottle, false);
+  assert.equal(saved.claimBottle, true);
+  assert.equal(saved.payRecruit, false);
+});
+
 test("conflicting legacy entries are not guessed for a new token", () => {
   const storage = memoryStorage();
   const oldA = { id: "old-a", roleId: "role-a" };

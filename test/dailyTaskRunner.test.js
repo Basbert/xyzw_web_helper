@@ -56,6 +56,7 @@ const settings = {
   claimHangUp: false,
   openBox: true,
   arenaEnable: false,
+  startBottle: false,
   claimBottle: false,
   claimEmail: false,
   blackMarketPurchase: true,
@@ -203,12 +204,59 @@ function bottleFixture(progress, running = false) {
 test("a stopped salt jar starts even when the harvest goal is already reached or claimed", async () => {
   for (const progress of [1, -1]) {
     const f = bottleFixture(progress);
-    const runSettings = { ...settings, claimBottle: true };
+    const runSettings = { ...settings, startBottle: true, claimBottle: true };
     await f.runner().run("account-a", {}, runSettings);
     await f.runner().run("account-a", {}, runSettings);
     assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
     assert.equal(f.role.dailyTask.complete[14], -1);
   }
+});
+
+test("legacy settings with harvesting disabled still default to starting the stopped salt jar", async () => {
+  const f = bottleFixture(0);
+  const { startBottle: _startBottle, ...legacySettings } = settings;
+  const result = await f.runner().run("account-a", {}, legacySettings);
+  assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
+  assert.equal(f.role.dailyTask.complete[14], 0);
+  assert.ok(
+    result.followUps.some(
+      ({ name, detail }) =>
+        name === "收获盐罐" && detail.includes("自动收获已关闭，盐罐正在计时"),
+    ),
+  );
+  assert.equal(
+    result.followUps.some(({ name }) => name === "检查盐罐计时"),
+    false,
+  );
+});
+
+test("with automatic start only, a running salt jar keeps its existing timer", async () => {
+  const f = bottleFixture(0, true);
+  await f.runner().run("account-a", {}, { ...settings, startBottle: true });
+  assert.deepEqual(f.bottleCommands(), []);
+  assert.equal(f.role.dailyTask.complete[14], 0);
+});
+
+test("with harvesting only, the salt reward can be collected without any timer commands", async () => {
+  const f = bottleFixture(0);
+  await f.runner().run("account-a", {}, { ...settings, claimBottle: true });
+  assert.deepEqual(f.bottleCommands(), ["bottlehelper_claim"]);
+  assert.equal(f.role.dailyTask.complete[14], -1);
+});
+
+test("automatic salt startup happens before a later daily task can stop the run", async () => {
+  const f = bottleFixture(0);
+  f.role.dailyTask.complete[6] = 2;
+  const send = f.store.sendMessageWithPromise;
+  f.store.sendMessageWithPromise = async (...args) => {
+    if (args[1] === "system_buygold") throw new Error("请求超时");
+    return send(...args);
+  };
+  await assert.rejects(
+    f.runner().run("account-a", {}, { ...settings, startBottle: true }),
+    /请求超时/,
+  );
+  assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
 });
 
 test("a running salt jar with a completed goal is left alone, and the disabled setting is respected", async () => {
@@ -219,7 +267,11 @@ test("a running salt jar with a completed goal is left alone, and the disabled s
     const f = bottleFixture(-1, running);
     const result = await f
       .runner()
-      .run("account-a", {}, { ...settings, claimBottle: enabled });
+      .run(
+        "account-a",
+        {},
+        { ...settings, startBottle: enabled, claimBottle: enabled },
+      );
     assert.deepEqual(f.bottleCommands(), []);
     assert.equal(
       result.followUps.some(({ name }) => name === "检查盐罐计时"),
@@ -231,7 +283,13 @@ test("a running salt jar with a completed goal is left alone, and the disabled s
 test("an explicitly zero salt jar timer can be started even before the server clock is available", async () => {
   const f = bottleFixture(-1);
   f.store.wsConnections["account-a"].client.serverTime = null;
-  await f.runner().run("account-a", {}, { ...settings, claimBottle: true });
+  await f
+    .runner()
+    .run(
+      "account-a",
+      {},
+      { ...settings, startBottle: true, claimBottle: true },
+    );
   assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
 });
 
@@ -239,7 +297,11 @@ test("a pending harvest still restarts and claims in the original order", async 
   const f = bottleFixture(0, true);
   const result = await f
     .runner()
-    .run("account-a", {}, { ...settings, claimBottle: true });
+    .run(
+      "account-a",
+      {},
+      { ...settings, startBottle: true, claimBottle: true },
+    );
   assert.deepEqual(f.bottleCommands(), [
     "bottlehelper_stop",
     "bottlehelper_start",
@@ -263,7 +325,11 @@ test("a start acknowledgement without a running timer remains in the final follo
   };
   const result = await f
     .runner()
-    .run("account-a", {}, { ...settings, claimBottle: true });
+    .run(
+      "account-a",
+      {},
+      { ...settings, startBottle: true, claimBottle: true },
+    );
   assert.deepEqual(f.bottleCommands(), ["bottlehelper_start"]);
   assert.ok(
     result.followUps.some(
@@ -279,7 +345,11 @@ test("an unknown bottle state for a completed harvest is reported without blind 
   delete f.role.bottleHelpers;
   const result = await f
     .runner()
-    .run("account-a", {}, { ...settings, claimBottle: true });
+    .run(
+      "account-a",
+      {},
+      { ...settings, startBottle: true, claimBottle: true },
+    );
   assert.deepEqual(f.bottleCommands(), []);
   assert.ok(
     result.followUps.some(
@@ -303,7 +373,13 @@ test("a lost start acknowledgement on an initially stopped salt jar only retries
       return result;
     };
     await assert.rejects(
-      f.runner().run("account-a", {}, { ...settings, claimBottle: true }),
+      f
+        .runner()
+        .run(
+          "account-a",
+          {},
+          { ...settings, startBottle: true, claimBottle: true },
+        ),
       /请求超时/,
     );
     assert.equal(attempts, applied ? 1 : 2);
