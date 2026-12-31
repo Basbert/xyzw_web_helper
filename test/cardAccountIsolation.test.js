@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { runMonthlyFishing } from "../src/utils/monthlyFishing.js";
 
 async function loadScriptStatements(relPath) {
   const sfc = await readFile(new URL(relPath, import.meta.url), "utf8");
@@ -110,6 +111,7 @@ test("MonthlyTasksCard sends newFree: false for batch normal fishing rods and gu
   ].join("\n\n");
 
   const calls = [];
+  let progress = 15;
   const ctx = {
     Number,
     Math,
@@ -121,8 +123,8 @@ test("MonthlyTasksCard sends newFree: false for batch normal fishing rods and gu
     fishToppingUp: { value: false },
     monthLoading: { value: false },
     monthActivity: { value: { myMonthInfo: { 2: { num: 15 } } } },
-    fishNum: { value: 15 },
-    isTodayAvailable: () => true,
+    fishResult: { value: "" },
+    runMonthlyFishing,
     message: { warning() {}, info() {}, success() {}, error() {} },
     tokenStore: {
       selectedToken: { id: "acc-1" },
@@ -136,9 +138,17 @@ test("MonthlyTasksCard sends newFree: false for batch normal fishing rods and gu
       getWebSocketStatus: () => "connected",
       async sendMessageWithPromise(tokenId, cmd, body) {
         calls.push({ tokenId, cmd, body });
+        if (cmd === "role_getroleinfo")
+          return {
+            role: {
+              statistics: { "artifact:normal:lottery:time": 0 },
+              items: { 1011: { quantity: 20 } },
+            },
+          };
         if (cmd === "activity_get") {
-          return { activity: { myMonthInfo: { 2: { num: 15 } } } };
+          return { activity: { myMonthInfo: { 2: { num: progress } } } };
         }
+        if (cmd === "artifact_lottery") progress += body.lotteryNumber;
         return {};
       },
       sendMessage() {},
@@ -153,7 +163,7 @@ test("MonthlyTasksCard sends newFree: false for batch normal fishing rods and gu
 
   await ctx.autoTopUpFish(5, 20, 160);
   const lotteryCalls = calls.filter((c) => c.cmd === "artifact_lottery");
-  // 3 free rod calls + 1 batch normal rod call (remaining = 20 - 15 = 5)
+  // Three free calls advance the monthly progress, then only two normal rods are used.
   assert.equal(lotteryCalls.length, 4);
   for (let i = 0; i < 3; i++) {
     assert.deepEqual(
@@ -168,7 +178,7 @@ test("MonthlyTasksCard sends newFree: false for batch normal fishing rods and gu
   assert.deepEqual(
     { ...lotteryCalls[3].body },
     {
-      lotteryNumber: 5,
+      lotteryNumber: 2,
       newFree: false,
       type: 1,
     },

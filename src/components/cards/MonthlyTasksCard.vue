@@ -73,6 +73,9 @@
           </n-dropdown>
         </n-button-group>
       </div>
+      <p v-if="fishResult" class="description" aria-live="polite">
+        {{ fishResult }}
+      </p>
       <p class="description muted">
         补齐规则：让“当前天数比例”和“完成比例”一致；若无剩余天数则按满额（{{
           FISH_TARGET
@@ -86,6 +89,7 @@
 import { useMessage } from "naive-ui";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useTokenStore } from "@/stores/tokenStore";
+import { runMonthlyFishing } from "@/utils/monthlyFishing";
 import MyCard from "../Common/MyCard.vue";
 
 const tokenStore = useTokenStore();
@@ -96,6 +100,7 @@ const ARENA_TARGET = 240;
 
 const monthLoading = ref(false);
 const fishToppingUp = ref(false);
+const fishResult = ref("");
 const arenaToppingUp = ref(false);
 const monthActivity = ref(null);
 let isUnmounted = false;
@@ -104,16 +109,24 @@ let monthlyRequestId = 0;
 let clockTimer = null;
 const currentTimeMs = ref(Date.now());
 
-const now = new Date();
-const daysInMonth = new Date(
-  now.getFullYear(),
-  now.getMonth() + 1,
-  0,
-).getDate();
-const dayOfMonth = now.getDate();
-const remainingDays = computed(() => Math.max(0, daysInMonth - dayOfMonth));
+const monthDate = computed(
+  () => new Date(currentTimeMs.value + 8 * 60 * 60 * 1000),
+);
+const daysInMonth = computed(() =>
+  new Date(
+    Date.UTC(
+      monthDate.value.getUTCFullYear(),
+      monthDate.value.getUTCMonth() + 1,
+      0,
+    ),
+  ).getUTCDate(),
+);
+const dayOfMonth = computed(() => monthDate.value.getUTCDate());
+const remainingDays = computed(() =>
+  Math.max(0, daysInMonth.value - dayOfMonth.value),
+);
 const monthProgress = computed(() =>
-  Math.min(1, Math.max(0, dayOfMonth / daysInMonth)),
+  Math.min(1, Math.max(0, dayOfMonth.value / daysInMonth.value)),
 );
 
 const myMonthInfo = computed(() => monthActivity.value?.myMonthInfo || {});
@@ -157,6 +170,7 @@ const isArenaActivityOpen = computed(() => isArenaOpenAt(currentTimeMs.value));
 
 const fetchMonthlyActivity = async (
   targetTokenId = tokenStore.selectedToken?.id,
+  { silent = false } = {},
 ) => {
   const resolvedTokenId =
     typeof targetTokenId === "string" || typeof targetTokenId === "number"
@@ -192,9 +206,13 @@ const fetchMonthlyActivity = async (
       tokenStore.selectedToken?.id !== resolvedTokenId
     )
       return false;
-    const act = result?.activity || result?.body?.activity || result;
+    const act =
+      result?.activity ||
+      result?.body?.activity ||
+      result?.data?.activity ||
+      result;
     monthActivity.value = act || null;
-    if (act) message.success("月度任务进度已更新");
+    if (act && !silent) message.success("月度任务进度已更新");
     return Boolean(act && typeof act === "object");
   } catch (e) {
     const generationChanged =
@@ -207,7 +225,7 @@ const fetchMonthlyActivity = async (
       requestId === monthlyRequestId &&
       tokenStore.selectedToken?.id === resolvedTokenId
     ) {
-      message.error(`获取月度任务失败：${e.message}`);
+      if (!silent) message.error(`获取月度任务失败：${e.message}`);
     }
     return false;
   } finally {
@@ -228,29 +246,19 @@ const readMonthlyProgress = (activity, type) => {
   )
     return null;
   const count = Number(raw);
-  return Number.isFinite(count) && count >= 0 ? count : null;
-};
-
-const getTodayStartSec = () => {
-  const d = new Date();
-  d.setHours(0, 0, 0, 0);
-  return Math.floor(d.getTime() / 1000);
-};
-const isTodayAvailable = (lastTimeSec) => {
-  if (!lastTimeSec || typeof lastTimeSec !== "number") return true;
-  return lastTimeSec < getTodayStartSec();
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
 };
 
 const topUpMonthly = (type) => {
   const isFish = type === "fish";
   const target = isFish ? FISH_TARGET : ARENA_TARGET;
   const current = isFish ? fishNum.value : arenaNum.value;
+  currentTimeMs.value = Date.now();
   const shouldBe = isFish ? fishShouldBe.value : arenaShouldBe.value;
   const need = Math.max(0, shouldBe - current);
+  if (isFish) return autoTopUpFish(need, shouldBe, target);
   if (need <= 0) return message.success("当前进度已达标，无需补齐");
-  return isFish
-    ? autoTopUpFish(need, shouldBe, target)
-    : autoTopUpArena(need, shouldBe, target);
+  return autoTopUpArena(need, shouldBe, target);
 };
 
 const completeMonthly = (type) => {
@@ -258,10 +266,9 @@ const completeMonthly = (type) => {
   const target = isFish ? FISH_TARGET : ARENA_TARGET;
   const current = isFish ? fishNum.value : arenaNum.value;
   const need = Math.max(0, target - current);
+  if (isFish) return autoTopUpFish(need, target, target);
   if (need <= 0) return message.success("已满额，无需完成");
-  return isFish
-    ? autoTopUpFish(need, target, target)
-    : autoTopUpArena(need, target, target);
+  return autoTopUpArena(need, target, target);
 };
 
 const onFishMoreSelect = (key) => {
@@ -271,113 +278,66 @@ const onArenaMoreSelect = (key) => {
   if (key === "complete-arena") completeMonthly("arena");
 };
 
-const autoTopUpFish = async (need, shouldBe, target) => {
+const autoTopUpFish = async (_need, shouldBe, target) => {
+  if (fishToppingUp.value) return;
   if (!tokenStore.selectedToken) return message.warning("请先选择Token");
   if (!isConnected.value) return message.warning("请先建立WS连接");
-  if (readMonthlyProgress(monthActivity.value, "fish") === null)
-    return message.warning("请先刷新并确认月度钓鱼进度");
+  const tokenId = tokenStore.selectedToken.id;
+  const initialClient = tokenStore.wsConnections?.[tokenId]?.client ?? null;
+  const initialSocket = initialClient?.socket;
+  const startGeneration =
+    typeof sessionGeneration === "number" ? sessionGeneration : null;
+  let sessionInvalidated = false;
+  const isSessionActive = () => {
+    if (sessionInvalidated) return false;
+    const active =
+      !isUnmounted &&
+      (startGeneration === null || sessionGeneration === startGeneration) &&
+      tokenStore.selectedToken?.id === tokenId &&
+      tokenStore.getWebSocketStatus(tokenId) === "connected" &&
+      (!initialClient ||
+        (tokenStore.wsConnections?.[tokenId]?.client === initialClient &&
+          initialClient.socket === initialSocket));
+    if (!active) sessionInvalidated = true;
+    return active;
+  };
   fishToppingUp.value = true;
+  fishResult.value = "正在读取本月最新进度...";
   try {
-    const tokenId = tokenStore.selectedToken.id;
-    const initialClient = tokenStore.wsConnections?.[tokenId]?.client ?? null;
-    const initialSocket = initialClient?.socket;
-    const startGeneration =
-      typeof sessionGeneration === "number" ? sessionGeneration : null;
-    let sessionInvalidated = false;
-    const isSessionActive = () => {
-      if (sessionInvalidated) return false;
-      const generationChanged =
-        startGeneration !== null &&
-        typeof sessionGeneration === "number" &&
-        sessionGeneration !== startGeneration;
-      const active =
-        !isUnmounted &&
-        !generationChanged &&
-        tokenStore.selectedToken?.id === tokenId &&
-        tokenStore.getWebSocketStatus(tokenId) === "connected" &&
-        (!initialClient ||
-          (tokenStore.wsConnections?.[tokenId]?.client === initialClient &&
-            initialClient.socket === initialSocket));
-      if (!active) sessionInvalidated = true;
-      return active;
-    };
-    let role = tokenStore.gameData?.roleInfo?.role;
-    if (!role) {
-      try {
-        await tokenStore.sendGetRoleInfo(tokenId);
-      } catch {}
-      if (!isSessionActive()) return;
-      role = tokenStore.gameData?.roleInfo?.role;
-    }
-    let freeUsed = 0;
-    let freeUncertain = false;
-    const lastFreeTime = Number(
-      role?.statisticsTime?.["artifact:normal:lottery:time"] || 0,
-    );
-    if (isTodayAvailable(lastFreeTime)) {
-      message.info("检测到今日免费钓鱼次数，开始消耗 3 次");
-      for (let i = 0; i < 3; i++) {
-        if (!isSessionActive()) break;
-        try {
-          await tokenStore.sendMessageWithPromise(
-            tokenId,
-            "artifact_lottery",
-            { lotteryNumber: 1, newFree: true, type: 1 },
-            8000,
-          );
-          freeUsed++;
-          if (!isSessionActive()) break;
-          await new Promise((r) => setTimeout(r, 500));
-        } catch {
-          freeUncertain = true;
-          break;
-        }
-      }
-      if (!isSessionActive()) return;
-      let refreshed = true;
-      if (freeUsed > 0 || freeUncertain)
-        refreshed = await fetchMonthlyActivity(tokenId);
-      if (!isSessionActive()) return;
-      if (freeUncertain) {
-        message.warning("免费钓鱼响应异常，请核对月度进度后再继续付费钓鱼");
-        return;
-      }
-      if (!refreshed) {
-        message.warning("无法确认最新钓鱼进度，已停止付费钓鱼");
-        return;
-      }
-    }
-    const currentProgress = readMonthlyProgress(monthActivity.value, "fish");
-    if (currentProgress === null)
-      return message.warning("无法确认最新钓鱼进度，已停止付费钓鱼");
-    let remaining = Math.max(0, shouldBe - currentProgress);
-    if (remaining <= 0) return message.success("已通过免费次数完成当日目标");
-    message.info(`开始付费钓鱼补齐：共需 ${remaining} 次（每次最多10）`);
-    while (remaining > 0 && isSessionActive()) {
-      const batch = Math.min(10, remaining);
-      try {
-        await tokenStore.sendMessageWithPromise(
+    const result = await runMonthlyFishing({
+      target: Math.min(shouldBe, target),
+      isSessionActive,
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      readProgress: async () => {
+        const refreshed = await fetchMonthlyActivity(tokenId, { silent: true });
+        return refreshed
+          ? readMonthlyProgress(monthActivity.value, "fish")
+          : null;
+      },
+      readRole: () =>
+        tokenStore.sendMessageWithPromise(
           tokenId,
-          "artifact_lottery",
-          { lotteryNumber: batch, newFree: false, type: 1 },
-          12000,
-        );
-      } catch (e) {
-        if (isSessionActive()) {
-          message.error(`钓鱼失败：${e.message}`);
-        }
-        break;
-      }
-      remaining -= batch;
-      if (!isSessionActive()) break;
-      await new Promise((r) => setTimeout(r, 800));
-    }
+          "role_getroleinfo",
+          {},
+          10000,
+          { beforeSend: isSessionActive },
+        ),
+      send: (cmd, params, timeout) =>
+        tokenStore.sendMessageWithPromise(tokenId, cmd, params, timeout, {
+          beforeSend: isSessionActive,
+        }),
+      onStatus: (text) => {
+        if (isSessionActive()) fishResult.value = text;
+      },
+    });
     if (!isSessionActive()) return;
-    await fetchMonthlyActivity(tokenId);
-    if (!isSessionActive()) return;
-    if (fishNum.value >= shouldBe || fishNum.value >= target)
-      message.success("钓鱼补齐完成");
-    else message.warning("钓鱼补齐已停止，未达到目标");
+    fishResult.value =
+      result.progress === null
+        ? result.detail
+        : `${result.detail}（月度进度 ${result.progress}/${target}）`;
+    if (result.status === "completed") message.success(fishResult.value);
+    else message.warning(fishResult.value);
   } finally {
     fishToppingUp.value = false;
   }
@@ -546,6 +506,7 @@ watch(
     if (newId === oldId) return;
     hasFetchedOnce.value = false;
     monthActivity.value = null;
+    fishResult.value = "";
     if (newId && tokenStore.getWebSocketStatus(newId) === "connected") {
       hasFetchedOnce.value = true;
       fetchMonthlyActivity(newId);
@@ -558,6 +519,7 @@ watch(
       ? tokenStore.getWebSocketStatus(tokenStore.selectedToken.id)
       : "disconnected",
   (status) => {
+    if (status !== "connected") hasFetchedOnce.value = false;
     if (status === "connected" && !hasFetchedOnce.value) {
       hasFetchedOnce.value = true;
       fetchMonthlyActivity(tokenStore.selectedToken?.id);

@@ -16,6 +16,7 @@ import {
   withManagedConnection,
 } from "../src/utils/batch/connectionManager.js";
 import * as connectionRecovery from "../src/utils/connectionRecovery.js";
+import * as monthlyFishing from "../src/utils/monthlyFishing.js";
 import { loadModule } from "./helpers/loadModule.js";
 
 const { EventEmitter } = eventEmitterPkg;
@@ -92,6 +93,7 @@ async function loadSfcSetup(url, dependencies = {}, globals = {}) {
   };
   const resolvedDeps = {
     vue: vueMock,
+    "@/utils/monthlyFishing": monthlyFishing,
     ...dependencies,
   };
   vm.runInNewContext(
@@ -165,6 +167,13 @@ test("Fix #1: MonthlyTasksCard refreshes progress and skips paid fishing when fr
     getWebSocketStatus: (id) => (id === "A" ? "connected" : "disconnected"),
     async sendMessageWithPromise(_tokenId, cmd, params) {
       sent.push({ cmd, params });
+      if (cmd === "role_getroleinfo")
+        return {
+          role: {
+            statistics: { "artifact:normal:lottery:time": 0 },
+            items: { 1011: { quantity: 100 } },
+          },
+        };
       if (cmd === "artifact_lottery" && params.newFree) {
         throw new Error("请求超时");
       }
@@ -193,6 +202,11 @@ test("Fix #1: MonthlyTasksCard refreshes progress and skips paid fishing when fr
     bindings.monthActivity.value = { myMonthInfo: { 2: { num: 3 } } };
     await bindings.autoTopUpFish(10, 50, 100);
     assert.ok(
+      sent.some(
+        (item) => item.cmd === "artifact_lottery" && item.params.newFree,
+      ),
+    );
+    assert.ok(
       sent.some((item) => item.cmd === "activity_get"),
       "free timeout must still refresh monthly activity",
     );
@@ -211,6 +225,7 @@ test("Fix #1: MonthlyTasksCard refreshes progress and skips paid fishing when fr
 test("Fix #9: MonthlyTasksCard detects A -> B -> A synchronous switch in fish and arena top-up", async () => {
   const sentFish = [];
   const fishGate = createDeferred();
+  const fishStarted = createDeferred();
   const nowSec = Math.floor(Date.now() / 1000);
   const msg = createMessageMock();
   const tokenStore = vue.reactive({
@@ -230,7 +245,15 @@ test("Fix #9: MonthlyTasksCard detects A -> B -> A synchronous switch in fish an
       tokenStore.wsConnections[id]?.status || "disconnected",
     async sendMessageWithPromise(tokenId, cmd, params) {
       sentFish.push({ tokenId, cmd, params });
-      if (cmd === "artifact_lottery" && sentFish.length === 1) {
+      if (cmd === "role_getroleinfo")
+        return {
+          role: {
+            statistics: { "artifact:normal:lottery:time": nowSec },
+            items: { 1011: { quantity: 100 } },
+          },
+        };
+      if (cmd === "artifact_lottery") {
+        fishStarted.resolve();
         await fishGate.promise;
       }
       return { myMonthInfo: { 2: { num: 0 } }, myArenaInfo: { num: 0 } };
@@ -249,7 +272,7 @@ test("Fix #9: MonthlyTasksCard detects A -> B -> A synchronous switch in fish an
   try {
     bindings.monthActivity.value = { myMonthInfo: { 2: { num: 0 } } };
     const run = bindings.autoTopUpFish(20, 50, 100);
-    await Promise.resolve();
+    await fishStarted.promise;
     tokenStore.selectedToken = { id: "B", name: "B" };
     tokenStore.selectedToken = { id: "A", name: "A" };
     fishGate.resolve();
@@ -1585,6 +1608,13 @@ test("monthly fishing stops when the same client reconnects with a new socket", 
     },
     async sendMessageWithPromise(_id, cmd, params) {
       sent.push({ cmd, params });
+      if (cmd === "role_getroleinfo")
+        return {
+          role: {
+            statistics: { "artifact:normal:lottery:time": 2000000000 },
+            items: { 1011: { quantity: 100 } },
+          },
+        };
       return { activity: { myMonthInfo: { 2: { num: 0 } } } };
     },
   });
@@ -1597,7 +1627,7 @@ test("monthly fishing stops when the same client reconnects with a new socket", 
     },
     {
       setTimeout(fn, delay) {
-        if (delay === 800) {
+        if (delay === 1000) {
           delayStarted.resolve();
           releaseDelay.promise.then(fn);
           return 1;
@@ -1696,6 +1726,8 @@ test("monthly top-ups stop when progress or a battle result cannot be confirmed"
         sent.push({ cmd, params });
         if (cmd === "activity_get") {
           if (scenario === "fish-refresh") throw new Error("timeout");
+          if (scenario === "fish-progress")
+            return { activity: { myMonthInfo: {} } };
           return {
             activity: {
               myArenaInfo: { num: 0 },
