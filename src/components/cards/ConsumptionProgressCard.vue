@@ -17,16 +17,19 @@
 
     <p class="description">
       {{
-        plan.active
-          ? "按当前活动进度和剩余库存估算"
-          : "未确认当前活动进度，按新一期从零开始估算"
+        taskClosed
+          ? "本期悬赏已截止，仅估算已持有活动道具"
+          : plan.active
+            ? "按当前活动进度和剩余库存估算"
+            : "未确认当前活动进度，按新一期从零开始估算"
       }}
       <span v-if="!connected"> · 当前未连接，库存可能已过时</span>
       <span v-else-if="refreshFailed"> · 刷新未完成，请稍后重试</span>
+      <span v-else-if="configFailed"> · 本期配置暂未读取，按历史规则规划</span>
     </p>
 
     <div class="estimate">
-      <div class="estimate-label">预计黄金道具 / 金鱼目标</div>
+      <div class="estimate-label">现有库存直算 / 金鱼目标</div>
       <div class="estimate-value">
         {{ plan.estimatedGold ?? "—" }} / {{ GOLD_TARGET }}
       </div>
@@ -61,7 +64,7 @@
       </div>
       <p class="description">
         按平均 {{ ORDINARY_PER_GOLD }} 个普通道具产出 1
-        个黄金道具估算，实际开启有随机性。按现有库存直算，未计活动产出、返箱、购入鱼竿等后续资源。
+        个黄金道具估算。直算只使用现有库存及预计盐罐次数。
       </p>
     </div>
 
@@ -75,6 +78,81 @@
         size="small"
       />
     </div>
+
+    <section class="estimate return-estimate">
+      <div class="estimate-label">含资源返还的循环估算 / 金鱼目标</div>
+      <div class="estimate-value">
+        {{ recyclePlan?.estimatedGold ?? "—" }} / {{ GOLD_TARGET }}
+      </div>
+      <p v-if="recyclePlan" class="description">
+        约相当于
+        {{ (recyclePlan.estimatedGold / GOLD_TARGET).toFixed(2) }} 次所需道具 ·
+        预计新增普通 {{ recyclePlan.additionalItems }}
+      </p>
+      <n-progress
+        v-if="recyclePlan"
+        type="line"
+        :percentage="
+          Math.min(100, (recyclePlan.estimatedGold / GOLD_TARGET) * 100)
+        "
+        :height="8"
+        :show-indicator="false"
+      />
+      <div class="setting-item">
+        <n-checkbox v-model:checked="normalFishing" :disabled="taskClosed"
+          >计入普通钓鱼返还（{{ inventory.normalFish ?? "—" }} 根）</n-checkbox
+        >
+        <n-checkbox v-model:checked="buyGoldRods" :disabled="taskClosed"
+          >金砖按 600/根购买黄金鱼竿（限金砖悬赏额度）</n-checkbox
+        >
+      </div>
+      <div v-if="recyclePlan" class="return-details">
+        <div>
+          宝箱循环 · 返箱约
+          {{ formatAmount(recyclePlan.returns.box.box) }} 积分，钻石宝箱约
+          {{ formatAmount(recyclePlan.returns.box.diamond) }} 金砖
+        </div>
+        <div>
+          钓鱼返还 · 约
+          {{ formatAmount(recyclePlan.returns.fishing.fish) }} 黄金鱼竿、{{
+            formatAmount(recyclePlan.returns.fishing.recruit)
+          }}
+          招募令、{{ formatAmount(recyclePlan.returns.fishing.box) }} 宝箱积分
+        </div>
+        <div>
+          活动道具返还 · 约
+          {{ formatAmount(recyclePlan.returns.pack.recruit) }} 招募令、{{
+            formatAmount(recyclePlan.returns.pack.box)
+          }}
+          宝箱积分、{{ formatAmount(recyclePlan.returns.pack.diamond) }} 金砖
+        </div>
+        <div v-if="buyGoldRods">
+          预计购买 {{ recyclePlan.rodsPurchased }} 根黄金鱼竿，花费
+          {{ formatAmount(recyclePlan.purchaseSpend) }} 金砖（已计入消耗）
+        </div>
+      </div>
+      <p v-else class="description">请刷新角色库存后计算。</p>
+      <p class="description">
+        {{
+          configLoading
+            ? "正在读取本期活动配置"
+            : event
+              ? "活动道具返还采用本期公开配置"
+              : "活动道具返还采用历期公开配置"
+        }}。
+        钓鱼与宝箱使用历史概率和循环均值，未计图鉴、周常、黑市折扣等其他新增资源。结果随运气与活动规则变化。
+      </p>
+      <details>
+        <summary class="description">估算口径</summary>
+        <p class="description">
+          每 500 新开宝箱积分预计返 260 积分及 1 个钻石宝箱，钻石宝箱按 360
+          金砖； 普通捕获每 20 次另得 1
+          黄金鱼竿，随机掉落按历史概率和保底折减估算。 活动道具平均每 4 个开出 1
+          个黄金道具，其余按奖励权重返还资源。
+          只累计本轮新获得的奖励并逐轮投入，既有活动进度不重复计返还。
+        </p>
+      </details>
+    </section>
 
     <div class="progress-list">
       <div v-for="item in plan.progress" :key="item.id" class="progress-item">
@@ -101,6 +179,12 @@
             {{ item.additionalItems }}
           </span>
           <span v-else>库存待确认</span>
+          <span v-if="recyclePlan" class="recycle-target">
+            含返还可达
+            {{ recyclePlan.progress[item.id - 1].reachableTarget }}
+            档，预计新增普通
+            {{ recyclePlan.progress[item.id - 1].additionalItems }}
+          </span>
         </div>
       </div>
     </div>
@@ -115,10 +199,10 @@
         :disabled="!canPlan"
         @click="showCombosModal = true"
       >
-        查看库存可行方案
+        查看直算可行方案
       </n-button>
       <span v-if="plan.remainingOrdinary === 0" class="description"
-        >按估算已满足目标</span
+        >直算预计已满足目标</span
       >
       <span
         v-else-if="
@@ -127,11 +211,14 @@
         "
         class="description"
       >
-        现有库存预计不足
+        直算预计不足
       </span>
     </div>
 
-    <div v-if="plan.active || inventory.ordinary > 0" class="setting-item">
+    <div
+      v-if="event && (plan.active || inventory.ordinary > 0)"
+      class="setting-item"
+    >
       <span>使用普通道具</span>
       <n-input-number
         v-model:value="activityNumber"
@@ -153,7 +240,7 @@
     <n-modal
       v-model:show="showCombosModal"
       preset="card"
-      title="库存可行方案（最多 20 个）"
+      title="直算可行方案（最多 20 个）"
       style="width: min(800px, calc(100vw - 32px))"
     >
       <p class="description">
@@ -161,7 +248,7 @@
       </p>
       <div class="cp-modal-scroll">
         <div v-if="feasibleCombos.length === 0">
-          当前没有需追加消耗的可行方案
+          当前没有需追加消耗的直算可行方案
         </div>
         <div
           v-for="(combo, index) in feasibleCombos"
@@ -189,6 +276,7 @@
 <script setup>
 import { useMessage } from "naive-ui";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { useShanghaiClock } from "@/hooks/useShanghaiClock";
 import { useTokenStore } from "@/stores/tokenStore";
 import {
   calculateConsumptionProgress,
@@ -198,6 +286,16 @@ import {
   ORDINARY_PER_GOLD,
   readConsumptionInventory,
 } from "@/utils/consumptionProgress";
+import {
+  estimateConsumptionReturns,
+  HISTORICAL_PACK_RETURNS,
+  loadConsumptionEvents,
+  resolveConsumptionEvent,
+} from "@/utils/consumptionReturns";
+import {
+  getEstimatedServerNowSec,
+  sampleFromWebSocketClient,
+} from "@/utils/serverClock";
 
 const tokenStore = useTokenStore();
 const message = useMessage();
@@ -209,6 +307,13 @@ const refreshing = ref(false);
 const refreshFailed = ref(false);
 const activityPayload = ref(null);
 const roleVerified = ref(false);
+const normalFishing = ref(true);
+const buyGoldRods = ref(false);
+const events = ref([]);
+const configLoading = ref(false);
+const configFailed = ref(false);
+const now = useShanghaiClock();
+const formatAmount = (value) => Math.round(value).toLocaleString("zh-CN");
 let generation = 0;
 
 const selectedId = computed(() => tokenStore.selectedToken?.id);
@@ -221,12 +326,52 @@ const socket = computed(
   () =>
     selectedId.value && tokenStore.getWebSocketClient(selectedId.value)?.socket,
 );
-const inventory = computed(() =>
-  readConsumptionInventory(tokenStore.gameData?.roleInfo),
+const currentServerTime = (fallback = Date.now()) =>
+  getEstimatedServerNowSec(
+    sampleFromWebSocketClient(tokenStore.getWebSocketClient(selectedId.value)),
+    fallback,
+  );
+const event = computed(() =>
+  activityPayload.value
+    ? resolveConsumptionEvent(
+        events.value,
+        activityPayload.value,
+        currentServerTime(now.value),
+      )
+    : null,
 );
-const tasks = computed(() => findConsumptionTasks(activityPayload.value));
+const inventory = computed(() =>
+  readConsumptionInventory(tokenStore.gameData?.roleInfo, event.value?.itemIds),
+);
+const taskClosed = computed(
+  () => !!event.value && currentServerTime(now.value) >= event.value.taskEnd,
+);
+const tasks = computed(() => {
+  if (!event.value) return null;
+  const exact = findConsumptionTasks(activityPayload.value, event.value.taskId);
+  if (exact) return exact;
+  const complete = findConsumptionTasks(activityPayload.value);
+  return complete && Object.keys(complete).length === 5
+    ? complete
+    : taskClosed.value
+      ? {}
+      : null;
+});
 const plan = computed(() =>
-  calculateConsumptionProgress(inventory.value, tasks.value, saltBudget.value),
+  calculateConsumptionProgress(
+    inventory.value,
+    tasks.value,
+    saltBudget.value,
+    taskClosed.value,
+  ),
+);
+const recyclePlan = computed(() =>
+  estimateConsumptionReturns(inventory.value, tasks.value, saltBudget.value, {
+    normalFishing: normalFishing.value,
+    buyGoldRods: buyGoldRods.value,
+    packReturns: event.value?.rates || HISTORICAL_PACK_RETURNS,
+    taskClosed: taskClosed.value,
+  }),
 );
 const canPlan = computed(
   () =>
@@ -243,6 +388,8 @@ const canOpen = computed(
   () =>
     connected.value &&
     roleVerified.value &&
+    !!event.value &&
+    !configLoading.value &&
     !state.value.isRunning &&
     !refreshing.value &&
     Number.isSafeInteger(activityNumber.value) &&
@@ -257,6 +404,24 @@ async function fetchActivityData() {
   const current = generation;
   refreshing.value = true;
   refreshFailed.value = false;
+
+  if (!configLoading.value) {
+    configLoading.value = true;
+    configFailed.value = false;
+    loadConsumptionEvents(tokenStore, id)
+      .then((result) => {
+        if (generation === current) events.value = result;
+      })
+      .catch(() => {
+        if (generation === current) {
+          events.value = [];
+          configFailed.value = true;
+        }
+      })
+      .finally(() => {
+        if (generation === current) configLoading.value = false;
+      });
+  }
 
   try {
     const [roleResult, activityResult] = await Promise.allSettled([
@@ -281,10 +446,17 @@ watch(
     generation++;
     activityPayload.value = null;
     roleVerified.value = false;
+    events.value = [];
+    configLoading.value = false;
+    configFailed.value = false;
     refreshing.value = false;
     refreshFailed.value = false;
     showCombosModal.value = false;
-    if (id !== previous?.[0]) saltBudget.value = 0;
+    if (id !== previous?.[0]) {
+      saltBudget.value = 0;
+      normalFishing.value = true;
+      buyGoldRods.value = false;
+    }
     if (connected.value) fetchActivityData();
   },
   { immediate: true },
@@ -308,20 +480,26 @@ async function openActivityItem() {
   const current = generation;
   const number = activityNumber.value;
   const currentSocket = socket.value;
+  const itemId = event.value.itemIds.ordinary;
   state.value.isRunning = true;
 
   try {
     await tokenStore.sendMessageWithPromise(
       id,
       "item_openpack",
-      { itemId: 5261, index: 0, number },
+      { itemId, index: 0, number },
       10000,
       {
         beforeSend: () =>
           generation === current &&
           selectedId.value === id &&
           socket.value === currentSocket &&
-          connected.value,
+          connected.value &&
+          resolveConsumptionEvent(
+            events.value,
+            activityPayload.value,
+            currentServerTime(),
+          )?.itemIds.ordinary === itemId,
       },
     );
     if (generation === current)
@@ -380,6 +558,15 @@ async function openActivityItem() {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.return-details {
+  font-size: var(--font-size-sm);
+  display: grid;
+  gap: 4px;
+}
+.recycle-target {
+  width: 100%;
+  color: var(--primary-color);
 }
 .estimate-label,
 .description,

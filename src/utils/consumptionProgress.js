@@ -3,11 +3,11 @@ import { readItemCount } from "./manualBatchHelpers.js";
 // Existing consumption-event schedule. Each threshold is cumulative.
 export const GOLD_TARGET = 250;
 export const ORDINARY_PER_GOLD = 4;
-const BOX_POINTS = { 2001: 1, 2002: 10, 2003: 20, 2004: 50 };
+export const BOX_POINTS = { 2001: 1, 2002: 10, 2003: 20, 2004: 50 };
 
 const repeatRewards = (values) =>
   values.flatMap((value) => Array.from({ length: 5 }, () => value));
-const TASKS = [
+export const CONSUMPTION_TASKS = [
   {
     id: 1,
     name: "招募",
@@ -78,7 +78,7 @@ function itemCount(roleInfo, itemId) {
   }
 }
 
-export function readConsumptionInventory(roleInfo) {
+export function readConsumptionInventory(roleInfo, itemIds = null) {
   const boxCounts = Object.entries(BOX_POINTS).map(([id, points]) => {
     const quantity = itemCount(roleInfo, id);
     return quantity === null ? null : quantity * points;
@@ -89,43 +89,51 @@ export function readConsumptionInventory(roleInfo) {
       ? null
       : boxCounts.reduce((sum, value) => sum + value, 0),
     fish: itemCount(roleInfo, 1012),
+    normalFish: itemCount(roleInfo, 1011),
+    diamondBoxes: itemCount(roleInfo, 2005),
     diamond: count((roleInfo?.role || roleInfo?.data?.role)?.diamond),
-    ordinary: itemCount(roleInfo, 5261),
-    gold: itemCount(roleInfo, 5262),
+    ordinary: itemIds ? itemCount(roleInfo, itemIds.ordinary) : null,
+    gold: itemIds ? itemCount(roleInfo, itemIds.gold) : null,
   };
 }
 
 // Prefer the complete five-task record. If multiple activity records match, do
 // not pick an arbitrary one. Older responses may omit tasks with zero progress.
-export function findConsumptionTasks(response) {
+export function findConsumptionTasks(response, expectedId = null) {
   const data = response?.body || response?.data || response;
   const activities =
     data?.activity?.commonActivityInfo || data?.commonActivityInfo;
   if (!activities || typeof activities !== "object") return null;
-  const candidates = Object.values(activities)
-    .map((activity) => activity?.task)
+  const candidates = Object.entries(activities)
+    .filter(
+      ([id, activity]) =>
+        expectedId === null ||
+        String(expectedId) === id ||
+        String(expectedId) === String(activity?.id),
+    )
+    .map(([, activity]) => activity?.task)
     .filter((task) => {
       if (!task || typeof task !== "object" || Array.isArray(task))
         return false;
       const entries = Object.entries(task);
       return (
-        entries.length > 0 &&
+        (entries.length > 0 || expectedId !== null) &&
         entries.every(
           ([id, value]) =>
-            TASKS.some((config) => String(config.id) === id) &&
+            CONSUMPTION_TASKS.some((config) => String(config.id) === id) &&
             count(value) !== null,
         )
       );
     });
   const complete = candidates.filter(
-    (task) => Object.keys(task).length === TASKS.length,
+    (task) => Object.keys(task).length === CONSUMPTION_TASKS.length,
   );
   if (complete.length === 1) return complete[0];
   if (complete.length === 0 && candidates.length === 1) return candidates[0];
   return null;
 }
 
-function taskProgress(task, current, available) {
+function taskProgress(task, current, available, taskClosed) {
   const { id, name, unit, thresholds, rewards } = task;
   const completed = thresholds.filter(
     (threshold) => threshold <= current,
@@ -138,7 +146,7 @@ function taskProgress(task, current, available) {
   for (let index = completed; index < thresholds.length; index++) {
     const threshold = thresholds[index];
     const cost = threshold - current;
-    if (available === null || cost > available) break;
+    if (taskClosed || available === null || cost > available) break;
     delta += rewards[index];
     options.push({ id, name, unit, threshold, cost, delta });
   }
@@ -158,7 +166,12 @@ function taskProgress(task, current, available) {
   };
 }
 
-export function calculateConsumptionProgress(inventory, tasks, saltBudget = 0) {
+export function calculateConsumptionProgress(
+  inventory,
+  tasks,
+  saltBudget = 0,
+  taskClosed = false,
+) {
   const active = tasks !== null;
   const budgets = [
     inventory.recruit,
@@ -167,8 +180,13 @@ export function calculateConsumptionProgress(inventory, tasks, saltBudget = 0) {
     Math.min(60, count(saltBudget) ?? 0),
     inventory.diamond,
   ];
-  const progress = TASKS.map((task, index) =>
-    taskProgress(task, count(tasks?.[task.id]) ?? 0, budgets[index]),
+  const progress = CONSUMPTION_TASKS.map((task, index) =>
+    taskProgress(
+      task,
+      count(tasks?.[task.id]) ?? 0,
+      budgets[index],
+      taskClosed,
+    ),
   );
   const stockOrdinary = active ? inventory.ordinary : 0;
   const stockGold = active ? inventory.gold : 0;
