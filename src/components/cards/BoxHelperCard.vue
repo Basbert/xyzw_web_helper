@@ -36,19 +36,25 @@
             :disabled="state.isRunning"
             data-testid="box-type-select"
           />
-          <n-select
+          <HelperQuantitySelect
             v-model:value="number"
             :options="numberOptions"
             :disabled="state.isRunning"
-            data-testid="box-number-select"
+            test-id="box-number-select"
           />
         </div>
+        <HelperRunProgress
+          :visible="state.isRunning || !!state.result"
+          :completed="state.completed"
+          :total="state.total"
+          :text="progressText"
+        />
       </div>
     </template>
     <template #action>
       <n-button
         type="primary"
-        :disabled="state.isRunning"
+        :disabled="state.isRunning || !validNumber"
         secondary
         size="small"
         block
@@ -82,6 +88,8 @@ import {
   runInventoryVerifiedGameCommand,
   sleep,
 } from "@/utils/helperTaskRunner";
+import HelperQuantitySelect from "../Common/HelperQuantitySelect.vue";
+import HelperRunProgress from "../Common/HelperRunProgress.vue";
 import MyCard from "../Common/MyCard.vue";
 
 const tokenStore = useTokenStore();
@@ -154,6 +162,9 @@ const typeOptions = [
 ];
 
 const number = ref(10);
+const validNumber = computed(
+  () => Number.isSafeInteger(number.value) && number.value > 0,
+);
 const numberOptions = [
   { label: "10", value: 10 },
   { label: "100", value: 100 },
@@ -165,6 +176,19 @@ const numberOptions = [
 
 const state = ref({
   isRunning: false,
+  completed: 0,
+  total: 0,
+  phase: "",
+  result: "",
+});
+const progressText = computed(() => {
+  const run = state.value;
+  if (!run.isRunning) return run.result;
+  if (run.phase === "checking") return "正在核对宝箱库存";
+  if (run.phase === "confirmed")
+    return `库存已核对 ${run.completed}/${run.total} 个`;
+  const count = `已获回包的请求共涉及 ${run.completed}/${run.total} 个`;
+  return run.phase === "verifying" ? `${count}，正在核对库存` : count;
 });
 
 const batchclaimboxpointreward = async () => {
@@ -214,8 +238,18 @@ const handleBoxHelper = async () => {
   };
   const selectedType = type.value;
   const selectedNumber = number.value;
+  if (!validNumber.value) {
+    message.warning("请输入有效的消耗数量");
+    return;
+  }
 
-  state.value.isRunning = true;
+  Object.assign(state.value, {
+    isRunning: true,
+    completed: 0,
+    total: selectedNumber,
+    phase: "checking",
+    result: "",
+  });
   message.info("宝箱开启中");
 
   try {
@@ -251,8 +285,14 @@ const handleBoxHelper = async () => {
         await sleep(ms);
         ensureActiveSession();
       },
-      onProgress: () => {
+      onBatchProgress: (progress) => {
         ensureActiveSession();
+        Object.assign(state.value, progress);
+      },
+      onProgress: (progress) => {
+        ensureActiveSession();
+        state.value.completed = progress.completed;
+        state.value.phase = "confirmed";
       },
     });
 
@@ -260,10 +300,13 @@ const handleBoxHelper = async () => {
     await tokenStore.sendMessage(tokenId, "role_getroleinfo");
     // 更新活动进度
     tokenStore.sendMessage(tokenId, "activity_get");
-    message.success("宝箱开启完毕");
+    state.value.completed = selectedNumber;
+    state.value.result = `宝箱开启完毕，已核对 ${selectedNumber}/${selectedNumber} 个`;
+    message.success(state.value.result);
   } catch (error) {
     if (!isUnmounted) {
-      message.error(`宝箱开启失败：${getErrorMessage(error)}`);
+      state.value.result = `当前进度 ${state.value.completed}/${state.value.total} 个。宝箱开启失败：${getErrorMessage(error)}`;
+      message.error(state.value.result);
     }
   } finally {
     state.value.isRunning = false;
@@ -312,7 +355,7 @@ const handleBoxHelper = async () => {
 
   .selects {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 12px;
     margin-top: 12px;
   }

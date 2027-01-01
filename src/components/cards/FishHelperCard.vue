@@ -26,33 +26,27 @@
             :options="typeOptions"
             :disabled="state.isRunning"
           />
-          <n-select
+          <HelperQuantitySelect
             v-model:value="number"
             :options="numberOptions"
             :disabled="state.isRunning"
+            test-id="fish-number-select"
           />
         </div>
-        <p
-          v-if="state.visible && (state.isRunning || state.result)"
-          class="run-result"
-          aria-live="polite"
-        >
-          {{
-            state.isRunning
-              ? state.available === null
-                ? state.stopRequested
-                  ? "正在停止"
-                  : "正在核对鱼竿数量"
-                : `已获回包的请求共涉及 ${state.completed}/${state.total} 次${state.stopRequested ? "，正在停止" : ""}`
-              : state.result
-          }}
-        </p>
+        <HelperRunProgress
+          :visible="state.visible && (state.isRunning || !!state.result)"
+          :completed="state.completed"
+          :total="state.total"
+          :text="progressText"
+        />
       </div>
     </template>
     <template #action>
       <n-button
         type="primary"
-        :disabled="state.isRunning ? state.stopRequested : !connected"
+        :disabled="
+          state.isRunning ? state.stopRequested : !connected || !validNumber
+        "
         secondary
         size="small"
         block
@@ -76,11 +70,19 @@ import { computed, ref } from "vue";
 import { useManualBatchRun } from "@/composables/useManualBatchRun";
 import { useTokenStore } from "@/stores/tokenStore";
 import { readItemCount, runFishBatch } from "@/utils/manualBatchHelpers";
+import HelperQuantitySelect from "../Common/HelperQuantitySelect.vue";
+import HelperRunProgress from "../Common/HelperRunProgress.vue";
 import MyCard from "../Common/MyCard.vue";
 
 const tokenStore = useTokenStore();
 const message = useMessage();
 const { state, connected, run, stop } = useManualBatchRun(tokenStore, message);
+const progressText = computed(() => {
+  if (!state.isRunning) return state.result;
+  if (state.available === null)
+    return state.stopRequested ? "正在停止" : "正在核对鱼竿数量";
+  return `已获回包的请求共涉及 ${state.completed}/${state.total} 次${state.stopRequested ? "，正在停止" : ""}`;
+});
 
 const iconPath = computed(() => {
   return `${import.meta.env.BASE_URL}fish/hjyg.png`;
@@ -120,6 +122,9 @@ const typeOptions = [
 ];
 
 const number = ref(10);
+const validNumber = computed(
+  () => Number.isSafeInteger(number.value) && number.value > 0,
+);
 const numberOptions = [
   { label: "10", value: 10 },
   { label: "20", value: 20 },
@@ -129,12 +134,14 @@ const numberOptions = [
   { label: "160", value: 160 },
 ];
 
-const handleHelper = () =>
-  run(runFishBatch, {
+const handleHelper = () => {
+  if (!validNumber.value) return;
+  return run(runFishBatch, {
     type: type.value,
     requested: number.value,
     refreshActivity: true,
   });
+};
 </script>
 
 <style scoped lang="scss">
@@ -178,14 +185,9 @@ const handleHelper = () =>
 
   .selects {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 12px;
     margin-top: 12px;
   }
-}
-.run-result {
-  color: var(--text-secondary);
-  font-size: var(--font-size-sm);
-  margin: 12px 0 0;
 }
 </style>

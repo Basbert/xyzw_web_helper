@@ -26,19 +26,25 @@
           </div>
         </div>
         <div class="selects">
-          <n-select
+          <HelperQuantitySelect
             v-model:value="number"
             :options="numberOptions"
             :disabled="state.isRunning"
-            data-testid="recruit-number-select"
+            test-id="recruit-number-select"
           />
         </div>
+        <HelperRunProgress
+          :visible="state.isRunning || !!state.result"
+          :completed="state.completed"
+          :total="state.total"
+          :text="progressText"
+        />
       </div>
     </template>
     <template #action>
       <n-button
         type="primary"
-        :disabled="state.isRunning"
+        :disabled="state.isRunning || !validNumber"
         secondary
         size="small"
         block
@@ -62,6 +68,8 @@ import {
   runInventoryVerifiedGameCommand,
   sleep,
 } from "@/utils/helperTaskRunner";
+import HelperQuantitySelect from "../Common/HelperQuantitySelect.vue";
+import HelperRunProgress from "../Common/HelperRunProgress.vue";
 import MyCard from "../Common/MyCard.vue";
 
 const tokenStore = useTokenStore();
@@ -90,6 +98,9 @@ const dataList = computed(() => {
 });
 
 const number = ref(10);
+const validNumber = computed(
+  () => Number.isSafeInteger(number.value) && number.value > 0,
+);
 const numberOptions = [
   { label: "10", value: 10 },
   { label: "50", value: 50 },
@@ -100,6 +111,19 @@ const numberOptions = [
 
 const state = ref({
   isRunning: false,
+  completed: 0,
+  total: 0,
+  phase: "",
+  result: "",
+});
+const progressText = computed(() => {
+  const run = state.value;
+  if (!run.isRunning) return run.result;
+  if (run.phase === "checking") return "正在核对招募令库存";
+  if (run.phase === "confirmed")
+    return `库存已核对 ${run.completed}/${run.total} 个`;
+  const count = `已获回包的请求共涉及 ${run.completed}/${run.total} 个`;
+  return run.phase === "verifying" ? `${count}，正在核对库存` : count;
 });
 
 const handleHelper = async () => {
@@ -127,8 +151,18 @@ const handleHelper = async () => {
     }
   };
   const selectedNumber = number.value;
+  if (!validNumber.value) {
+    message.warning("请输入有效的消耗数量");
+    return;
+  }
 
-  state.value.isRunning = true;
+  Object.assign(state.value, {
+    isRunning: true,
+    completed: 0,
+    total: selectedNumber,
+    phase: "checking",
+    result: "",
+  });
   message.info("招募助手运行中");
 
   try {
@@ -164,8 +198,14 @@ const handleHelper = async () => {
         await sleep(ms);
         ensureActiveSession();
       },
-      onProgress: () => {
+      onBatchProgress: (progress) => {
         ensureActiveSession();
+        Object.assign(state.value, progress);
+      },
+      onProgress: (progress) => {
+        ensureActiveSession();
+        state.value.completed = progress.completed;
+        state.value.phase = "confirmed";
       },
     });
 
@@ -173,10 +213,13 @@ const handleHelper = async () => {
     await tokenStore.sendMessage(tokenId, "role_getroleinfo");
     // 更新活动进度
     tokenStore.sendMessage(tokenId, "activity_get");
-    message.success("招募完毕");
+    state.value.completed = selectedNumber;
+    state.value.result = `招募完毕，已核对 ${selectedNumber}/${selectedNumber} 个`;
+    message.success(state.value.result);
   } catch (error) {
     if (!isUnmounted) {
-      message.error(`招募失败：${getErrorMessage(error)}`);
+      state.value.result = `当前进度 ${state.value.completed}/${state.value.total} 个。招募失败：${getErrorMessage(error)}`;
+      message.error(state.value.result);
     }
   } finally {
     state.value.isRunning = false;
@@ -225,7 +268,7 @@ const handleHelper = async () => {
 
   .selects {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 12px;
     margin-top: 12px;
   }

@@ -468,3 +468,44 @@ test("runInventoryVerifiedGameCommand does not consume when inventory is insuffi
     /库存不足/,
   );
 });
+
+test("自定义消耗数量每批收到回包即上报进度，并在最终核对前标记状态", async () => {
+  let stock = 100;
+  const actions = [];
+  const result = await runInventoryVerifiedGameCommand({
+    tokenStore: {
+      async sendMessageWithPromise(_id, _cmd, params) {
+        actions.push(`send:${params.number}`);
+        stock -= params.number;
+      },
+    },
+    tokenId: "custom",
+    cmd: "item_openbox",
+    itemId: 2004,
+    total: 27,
+    createParams: (number) => ({ itemId: 2004, number }),
+    queryInventory: async () => {
+      actions.push(`query:${stock}`);
+      return { role: { items: { 2004: { quantity: stock } } } };
+    },
+    sleepFn: async () => {},
+    onBatchProgress: ({ phase, completed, total }) => {
+      actions.push(`${phase}:${completed}/${total}`);
+    },
+    onProgress: ({ completed, total }) =>
+      actions.push(`verified:${completed}/${total}`),
+  });
+  assert.deepEqual(actions, [
+    "query:100",
+    "send:10",
+    "running:10/27",
+    "send:10",
+    "running:20/27",
+    "send:7",
+    "running:27/27",
+    "verifying:27/27",
+    "query:73",
+    "verified:27/27",
+  ]);
+  assert.equal(result.completed, 27);
+});

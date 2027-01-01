@@ -243,6 +243,7 @@ export async function runInventoryVerifiedGameCommand({
   maxRetries = HELPER_MAX_RETRIES,
   sleepFn = sleep,
   onProgress,
+  onBatchProgress,
 }) {
   const targetTotal = Math.max(0, Math.trunc(Number(total) || 0));
   const initialRoleInfo = await queryInventory();
@@ -262,9 +263,11 @@ export async function runInventoryVerifiedGameCommand({
     const beforeCount = currentCount;
     const plan = buildTenBatchPlan(remaining, batchSize);
     let attemptedAmount = 0;
+    let acknowledgedAmount = 0;
     let lastStageError = null;
 
     for (const [index, batchAmount] of plan.entries()) {
+      let acknowledged = false;
       for (let attempt = 0; ; attempt++) {
         try {
           await tokenStore.sendMessageWithPromise(
@@ -273,6 +276,7 @@ export async function runInventoryVerifiedGameCommand({
             createParams(batchAmount),
             timeout,
           );
+          acknowledged = true;
           break;
         } catch (error) {
           lastStageError = error;
@@ -286,6 +290,17 @@ export async function runInventoryVerifiedGameCommand({
         }
       }
 
+      if (acknowledged) {
+        acknowledgedAmount += batchAmount;
+        onBatchProgress?.({
+          phase: "running",
+          completed: Math.min(
+            targetTotal,
+            verifiedConsumed + acknowledgedAmount,
+          ),
+          total: targetTotal,
+        });
+      }
       attemptedAmount += batchAmount;
 
       if (delayMs > 0 && index < plan.length - 1) {
@@ -293,6 +308,11 @@ export async function runInventoryVerifiedGameCommand({
       }
     }
 
+    onBatchProgress?.({
+      phase: "verifying",
+      completed: Math.min(targetTotal, verifiedConsumed + acknowledgedAmount),
+      total: targetTotal,
+    });
     const roleInfo = await queryInventory();
     currentCount = getItemQuantity(roleInfo, itemId);
     const totalConsumed = Math.max(0, initialCount - currentCount);
