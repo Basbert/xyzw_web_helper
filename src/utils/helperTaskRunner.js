@@ -228,6 +228,26 @@ export async function runBatchedGameCommand({
   return { batchCount: plan.length, completed };
 }
 
+function readVerifiedInventoryQuantity(response, itemId) {
+  const items =
+    response?.role?.items ?? response?.data?.role?.items ?? response?.items;
+  if (!items || typeof items !== "object" || Array.isArray(items))
+    throw new Error("服务器未返回有效库存");
+  const item = items[itemId];
+  if (item == null) return 0;
+  const quantity = item.quantity ?? item.count;
+  if (
+    quantity == null ||
+    typeof quantity === "boolean" ||
+    String(quantity).trim() === ""
+  )
+    throw new Error("服务器未返回有效物品数量");
+  const count = Number(quantity);
+  if (!Number.isSafeInteger(count) || count < 0)
+    throw new Error("服务器未返回有效物品数量");
+  return count;
+}
+
 export async function runInventoryVerifiedGameCommand({
   tokenStore,
   tokenId,
@@ -244,12 +264,13 @@ export async function runInventoryVerifiedGameCommand({
   sleepFn = sleep,
   onProgress,
   onBatchProgress,
+  shouldStop = () => false,
 }) {
   const targetTotal = Math.max(0, Math.trunc(Number(total) || 0));
   const initialRoleInfo = await queryInventory();
-  let currentCount = getItemQuantity(initialRoleInfo, itemId);
+  let currentCount = readVerifiedInventoryQuantity(initialRoleInfo, itemId);
 
-  if (currentCount < targetTotal) {
+  if (!shouldStop() && currentCount < targetTotal) {
     throw new Error(`库存不足：当前 ${currentCount}，需要 ${targetTotal}`);
   }
 
@@ -257,7 +278,7 @@ export async function runInventoryVerifiedGameCommand({
   let verifiedConsumed = 0;
   let verificationIndex = 0;
 
-  while (verifiedConsumed < targetTotal) {
+  while (verifiedConsumed < targetTotal && !shouldStop()) {
     verificationIndex += 1;
     const remaining = targetTotal - verifiedConsumed;
     const beforeCount = currentCount;
@@ -267,21 +288,27 @@ export async function runInventoryVerifiedGameCommand({
     let lastStageError = null;
 
     for (const [index, batchAmount] of plan.entries()) {
+      if (shouldStop()) break;
       let acknowledged = false;
-      for (let attempt = 0; ; attempt++) {
+      for (let attempt = 0; !shouldStop(); attempt++) {
         try {
           await tokenStore.sendMessageWithPromise(
             tokenId,
             cmd,
             createParams(batchAmount),
             timeout,
+            { beforeSend: () => !shouldStop() },
           );
           acknowledged = true;
           break;
         } catch (error) {
           lastStageError = error;
 
-          if (attempt < maxRetries && isRateLimitError(error)) {
+          if (
+            !shouldStop() &&
+            attempt < maxRetries &&
+            isRateLimitError(error)
+          ) {
             await sleepFn(retryDelayMs * (attempt + 1));
             continue;
           }
@@ -303,7 +330,7 @@ export async function runInventoryVerifiedGameCommand({
       }
       attemptedAmount += batchAmount;
 
-      if (delayMs > 0 && index < plan.length - 1) {
+      if (!shouldStop() && delayMs > 0 && index < plan.length - 1) {
         await sleepFn(delayMs);
       }
     }
@@ -314,11 +341,11 @@ export async function runInventoryVerifiedGameCommand({
       total: targetTotal,
     });
     const roleInfo = await queryInventory();
-    currentCount = getItemQuantity(roleInfo, itemId);
+    currentCount = readVerifiedInventoryQuantity(roleInfo, itemId);
     const totalConsumed = Math.max(0, initialCount - currentCount);
     const consumed = totalConsumed - verifiedConsumed;
 
-    if (consumed <= 0) {
+    if (consumed <= 0 && !shouldStop()) {
       const errorSuffix = lastStageError
         ? `，最近错误：${getErrorMessage(lastStageError)}`
         : "";
@@ -329,21 +356,23 @@ export async function runInventoryVerifiedGameCommand({
     onProgress?.({
       batchIndex: verificationIndex,
       batchAmount: attemptedAmount,
-      consumed,
+      consumed: Math.max(0, consumed),
       completed: Math.min(verifiedConsumed, targetTotal),
       total: targetTotal,
       beforeCount,
       afterCount: currentCount,
     });
 
-    if (verifiedConsumed < targetTotal && delayMs > 0) {
+    if (!shouldStop() && verifiedConsumed < targetTotal && delayMs > 0) {
       await sleepFn(delayMs);
     }
   }
 
+  const completed = Math.min(verifiedConsumed, targetTotal);
   return {
-    completed: targetTotal,
+    completed,
     finalCount: currentCount,
     initialCount,
+    ...(completed < targetTotal && shouldStop() ? { stopped: true } : {}),
   };
 }

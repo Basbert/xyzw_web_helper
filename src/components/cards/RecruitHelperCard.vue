@@ -44,14 +44,20 @@
     <template #action>
       <n-button
         type="primary"
-        :disabled="state.isRunning || !validNumber"
+        :disabled="state.isRunning ? state.stopRequested : !validNumber"
         secondary
         size="small"
         block
         data-testid="recruit-start-button"
-        @click="handleHelper"
+        @click="state.isRunning ? stopHelper() : handleHelper()"
       >
-        {{ state.isRunning ? "运行中" : "开始招募" }}
+        {{
+          state.isRunning
+            ? state.stopRequested
+              ? "正在停止"
+              : "停止招募"
+            : "开始招募"
+        }}
       </n-button>
     </template>
   </MyCard>
@@ -111,6 +117,7 @@ const numberOptions = [
 
 const state = ref({
   isRunning: false,
+  stopRequested: false,
   completed: 0,
   total: 0,
   phase: "",
@@ -119,12 +126,21 @@ const state = ref({
 const progressText = computed(() => {
   const run = state.value;
   if (!run.isRunning) return run.result;
+  if (run.stopRequested) {
+    return run.phase === "checking"
+      ? "正在停止，等待库存核对"
+      : `正在停止，当前进度 ${run.completed}/${run.total} 个`;
+  }
   if (run.phase === "checking") return "正在核对招募令库存";
   if (run.phase === "confirmed")
     return `库存已核对 ${run.completed}/${run.total} 个`;
   const count = `已获回包的请求共涉及 ${run.completed}/${run.total} 个`;
   return run.phase === "verifying" ? `${count}，正在核对库存` : count;
 });
+
+const stopHelper = () => {
+  if (state.value.isRunning) state.value.stopRequested = true;
+};
 
 const handleHelper = async () => {
   if (state.value.isRunning) {
@@ -137,10 +153,14 @@ const handleHelper = async () => {
   }
 
   const tokenId = tokenStore.selectedToken.id;
+  const initialClient = tokenStore.getWebSocketClient(tokenId);
+  const initialSocket = initialClient?.socket;
   const isSessionActive = () =>
     !isUnmounted &&
     tokenStore.selectedToken?.id === tokenId &&
-    tokenStore.getWebSocketStatus(tokenId) === "connected";
+    tokenStore.getWebSocketStatus(tokenId) === "connected" &&
+    tokenStore.getWebSocketClient(tokenId) === initialClient &&
+    initialClient?.socket === initialSocket;
   if (!isSessionActive()) {
     message.warning("请先连接当前角色");
     return;
@@ -158,6 +178,7 @@ const handleHelper = async () => {
 
   Object.assign(state.value, {
     isRunning: true,
+    stopRequested: false,
     completed: 0,
     total: selectedNumber,
     phase: "checking",
@@ -166,15 +187,19 @@ const handleHelper = async () => {
   message.info("招募助手运行中");
 
   try {
-    await runInventoryVerifiedGameCommand({
+    const result = await runInventoryVerifiedGameCommand({
       tokenStore: {
-        sendMessageWithPromise: async (id, cmd, params, timeoutMs) => {
+        sendMessageWithPromise: async (id, cmd, params, timeoutMs, options) => {
           ensureActiveSession();
           const res = await tokenStore.sendMessageWithPromise(
             id,
             cmd,
             params,
             timeoutMs,
+            {
+              beforeSend: () =>
+                isSessionActive() && options?.beforeSend?.() !== false,
+            },
           );
           ensureActiveSession();
           return res;
@@ -184,6 +209,7 @@ const handleHelper = async () => {
       cmd: "hero_recruit",
       itemId: 1001,
       total: selectedNumber,
+      shouldStop: () => state.value.stopRequested,
       timeout: HELPER_COMMAND_TIMEOUT_MS,
       delayMs: HELPER_BATCH_DELAY_MS,
       createParams: (amount) => ({ recruitType: 1, recruitNumber: amount }),
@@ -213,16 +239,22 @@ const handleHelper = async () => {
     await tokenStore.sendMessage(tokenId, "role_getroleinfo");
     // 更新活动进度
     tokenStore.sendMessage(tokenId, "activity_get");
-    state.value.completed = selectedNumber;
-    state.value.result = `招募完毕，已核对 ${selectedNumber}/${selectedNumber} 个`;
-    message.success(state.value.result);
+    state.value.completed = result.completed;
+    state.value.result = result.stopped
+      ? `已停止后续操作，库存已核对 ${result.completed}/${selectedNumber} 个`
+      : `招募完毕，已核对 ${selectedNumber}/${selectedNumber} 个`;
+    if (result.stopped) message.info(state.value.result);
+    else message.success(state.value.result);
   } catch (error) {
     if (!isUnmounted) {
-      state.value.result = `当前进度 ${state.value.completed}/${state.value.total} 个。招募失败：${getErrorMessage(error)}`;
+      state.value.result = state.value.stopRequested
+        ? `已停止后续操作，当前进度 ${state.value.completed}/${state.value.total} 个，结果待核对：${getErrorMessage(error)}`
+        : `当前进度 ${state.value.completed}/${state.value.total} 个。招募失败：${getErrorMessage(error)}`;
       message.error(state.value.result);
     }
   } finally {
     state.value.isRunning = false;
+    state.value.stopRequested = false;
   }
 };
 </script>

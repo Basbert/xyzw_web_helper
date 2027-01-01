@@ -509,3 +509,164 @@ test("自定义消耗数量每批收到回包即上报进度，并在最终核�
   ]);
   assert.equal(result.completed, 27);
 });
+
+test("宝箱在当前批次等待回包时点击停止，仅核对已消耗数量", async () => {
+  let stock = 100;
+  let stop = false;
+  let resolveBatch;
+  let notifyStarted;
+  const started = new Promise((resolve) => {
+    notifyStarted = resolve;
+  });
+  const response = new Promise((resolve) => {
+    resolveBatch = resolve;
+  });
+  const requests = [];
+  const verified = [];
+  const run = runInventoryVerifiedGameCommand({
+    tokenStore: {
+      async sendMessageWithPromise(_id, _cmd, params, _timeout, options) {
+        assert.equal(options.beforeSend(), true);
+        requests.push(params.number);
+        notifyStarted();
+        await response;
+        stock -= params.number;
+      },
+    },
+    tokenId: "box-stop",
+    cmd: "item_openbox",
+    itemId: 2001,
+    total: 50,
+    shouldStop: () => stop,
+    createParams: (number) => ({ itemId: 2001, number }),
+    queryInventory: async () => ({
+      role: { items: { 2001: { quantity: stock } } },
+    }),
+    onProgress: (progress) => verified.push(progress.completed),
+    sleepFn: async () => {},
+  });
+  await started;
+  stop = true;
+  resolveBatch();
+  assert.deepEqual(await run, {
+    completed: 10,
+    finalCount: 90,
+    initialCount: 100,
+    stopped: true,
+  });
+  assert.deepEqual(requests, [10]);
+  assert.deepEqual(verified, [10]);
+});
+
+test("招募点击停止后，批次间隔和库存差额检查均不会继续发送", async () => {
+  for (const when of ["delay", "verify"]) {
+    let stock = 100;
+    let stop = false;
+    let inventoryReads = 0;
+    const requests = [];
+    const result = await runInventoryVerifiedGameCommand({
+      tokenStore: {
+        async sendMessageWithPromise(_id, _cmd, params) {
+          requests.push(params.recruitNumber);
+          stock -=
+            when === "verify" && requests.length === 1
+              ? 6
+              : params.recruitNumber;
+        },
+      },
+      tokenId: "recruit-stop",
+      cmd: "hero_recruit",
+      itemId: 1001,
+      total: 30,
+      shouldStop: () => stop,
+      createParams: (recruitNumber) => ({ recruitType: 1, recruitNumber }),
+      queryInventory: async () => {
+        inventoryReads++;
+        if (when === "verify" && inventoryReads === 2) stop = true;
+        return { role: { items: { 1001: { quantity: stock } } } };
+      },
+      sleepFn: async () => {
+        if (when === "delay") stop = true;
+      },
+    });
+    assert.deepEqual(requests, when === "delay" ? [10] : [10, 10, 10]);
+    assert.equal(result.completed, when === "delay" ? 10 : 26);
+    assert.equal(result.stopped, true);
+    assert.equal(inventoryReads, 2);
+  }
+});
+
+test("停止时取消尚未发出的请求，并阻止已经拒绝的限流请求重试", async () => {
+  for (const scenario of ["queued", "rate-limit", "initial"]) {
+    let stop = false;
+    let attempts = 0;
+    let sent = 0;
+    let inventoryReads = 0;
+    const result = await runInventoryVerifiedGameCommand({
+      tokenStore: {
+        async sendMessageWithPromise(_id, _cmd, _params, _timeout, options) {
+          attempts++;
+          if (scenario === "queued") {
+            stop = true;
+            assert.equal(options.beforeSend(), false);
+            throw Object.assign(new Error("请求在发送前已取消"), {
+              notSent: true,
+            });
+          }
+          assert.equal(options.beforeSend(), true);
+          sent++;
+          throw new Error("服务器错误: 400312 - 操作过快");
+        },
+      },
+      tokenId: "stop-before-send",
+      cmd: "item_openbox",
+      itemId: 2001,
+      total: 50,
+      shouldStop: () => stop,
+      createParams: (number) => ({ itemId: 2001, number }),
+      queryInventory: async () => {
+        inventoryReads++;
+        if (scenario === "initial") stop = true;
+        return { role: { items: { 2001: { quantity: 100 } } } };
+      },
+      sleepFn: async () => {
+        stop = true;
+      },
+    });
+    assert.deepEqual(result, {
+      completed: 0,
+      finalCount: 100,
+      initialCount: 100,
+      stopped: true,
+    });
+    assert.equal(attempts, scenario === "initial" ? 0 : 1);
+    assert.equal(sent, scenario === "rate-limit" ? 1 : 0);
+    assert.equal(inventoryReads, scenario === "initial" ? 1 : 2);
+  }
+});
+
+test("停止后的库存回包不完整时无法声称已经消耗剩余库存", async () => {
+  let stop = false;
+  let inventoryReads = 0;
+  await assert.rejects(
+    runInventoryVerifiedGameCommand({
+      tokenStore: {
+        async sendMessageWithPromise() {
+          stop = true;
+        },
+      },
+      tokenId: "stop-unknown",
+      cmd: "hero_recruit",
+      itemId: 1001,
+      total: 50,
+      shouldStop: () => stop,
+      createParams: (recruitNumber) => ({ recruitType: 1, recruitNumber }),
+      queryInventory: async () =>
+        ++inventoryReads === 1
+          ? { role: { items: { 1001: { quantity: 100 } } } }
+          : {},
+      sleepFn: async () => {},
+    }),
+    /未返回有效库存/,
+  );
+});
